@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 
 from account_storage import AccountStorageError, normalize_account_key
 from automation import AutomationValidationError, _clean_text, _safe_item_id, MAX_MATERIAL_CHARS
+from card_pools import (CardPoolError, DEFAULT_POOL_ID, pool_id, registry_document,
+                        manifest_rows, inventory_projection)
 
 PRODUCTS_FILE = "products_config.json"
 RECEIPT_FIELD = "_ops_receipt"
@@ -198,8 +200,8 @@ def normalise_template_input(raw, snapshot, preserved_item_ids=None):
     except AutomationValidationError as exc:
         raise FulfillmentConfigError(message=str(exc)) from exc
     delivery = raw.get("delivery")
-    if delivery not in {"redeem", "pan"}:
-        raise FulfillmentConfigError(message="delivery 只能是 redeem/pan")
+    if delivery not in {"redeem", "pan", "material"}:
+        raise FulfillmentConfigError(message="请选择卡密、固定文字资料或网盘资源")
     enabled = raw.get("enabled", True)
     enabled = True if enabled is None else enabled
     if type(enabled) is not bool:
@@ -212,6 +214,21 @@ def normalise_template_input(raw, snapshot, preserved_item_ids=None):
             if not isinstance(value, str) or len(value.strip()) > limit or "\x00" in value:
                 raise FulfillmentConfigError()
             result[key] = value.strip()
+    if delivery == "redeem":
+        try:
+            result["pool_id"] = pool_id(raw.get("pool_id") or DEFAULT_POOL_ID)
+        except CardPoolError as exc:
+            raise FulfillmentConfigError(message=str(exc)) from exc
+    if delivery in {"material", "redeem"}:
+        payload = raw.get("payload")
+        if payload is not None or delivery == "material":
+            if payload == "" and delivery == "redeem":
+                result["payload"] = ""
+            else:
+                try:
+                    result["payload"] = _clean_text(payload, limit=MAX_MATERIAL_CHARS, field="发货内容")
+                except AutomationValidationError as exc:
+                    raise FulfillmentConfigError(message=str(exc)) from exc
     if delivery == "pan":
         tags = raw.get("resource_match")
         if not isinstance(tags, list) or not tags or len(tags) > 32 or any(not isinstance(tag, str) or not tag.strip() or len(tag.strip()) > 120 for tag in tags):
@@ -222,6 +239,8 @@ def normalise_template_input(raw, snapshot, preserved_item_ids=None):
 
 def template_public(item):
     result = {key: copy.deepcopy(item[key]) for key in ("id", "name", "description", "price", "delivery", "resource_match") if key in item}
+    if item.get("delivery") == "redeem":
+        result["pool_id"] = item.get("pool_id", DEFAULT_POOL_ID)
     result.update(item_ids=item_ids(item), enabled=item.get("enabled", True))
     result["item_count"] = len(result["item_ids"])
     if item.get("payload") or item.get("material"):
@@ -232,12 +251,20 @@ def template_public(item):
 def upsert_template(document, raw, snapshot, *, new_id):
     result = without_receipt(products_document(document))
     template_id = str(raw.get("id") or "").strip()
-    matches = [pos for pos, row in enumerate(result["types"]) if row.get("delivery") in {"redeem", "pan"} and str(row.get("id") or "") == template_id]
+    matches = [pos for pos, row in enumerate(result["types"]) if row.get("delivery") in {"redeem", "pan", "material"} and str(row.get("id") or "") == template_id]
     if len(matches) > 1:
         raise FulfillmentConfigError("clarification_required")
     position = matches[0] if matches else None
     previous = result["types"][position] if position is not None else {}
-    clean = normalise_template_input(raw, snapshot, item_ids(previous))
+    incoming = dict(raw)
+    if incoming.get("enabled") is None and previous:
+        incoming["enabled"] = previous.get("enabled", True)
+    if previous.get("delivery") == raw.get("delivery"):
+        if incoming.get("payload") is None:
+            incoming["payload"] = previous.get("payload", previous.get("material"))
+        if incoming.get("pool_id") is None:
+            incoming["pool_id"] = previous.get("pool_id", DEFAULT_POOL_ID)
+    clean = normalise_template_input(incoming, snapshot, item_ids(previous))
     saved = {**previous, **clean, "id": template_id if position is not None else new_id}
     # The manual endpoint treats omission/null of these known optional fields
     # as clearing them. Preserve only unknown extensions by default here.
@@ -247,6 +274,11 @@ def upsert_template(document, raw, snapshot, *, new_id):
     saved.pop("item_id", None)
     if saved["delivery"] != "pan":
         saved.pop("resource_match", None)
+    if saved["delivery"] != "redeem":
+        saved.pop("pool_id", None)
+    if saved["delivery"] not in {"redeem", "material"}:
+        saved.pop("payload", None)
+    saved.pop("material", None)
     targets = set(saved["item_ids"])
     if any(targets.intersection(item_ids(row)) for index, row in enumerate(result["types"]) if index != position):
         raise FulfillmentConfigError("clarification_required", "商品已绑定其他模板，请明确处理绑定冲突")
@@ -259,7 +291,7 @@ def upsert_template(document, raw, snapshot, *, new_id):
 
 def remove_template(document, template_id):
     result = without_receipt(products_document(document))
-    retained = [row for row in result["types"] if not (row.get("delivery") in {"redeem", "pan"} and str(row.get("id") or "") == template_id)]
+    retained = [row for row in result["types"] if not (row.get("delivery") in {"redeem", "pan", "material"} and str(row.get("id") or "") == template_id)]
     if len(retained) == len(result["types"]):
         raise FulfillmentConfigError("not_found", "发货模板不存在", 404)
     result["types"] = retained
@@ -288,8 +320,11 @@ def configure_target(document, item_id, title, delivery, *, enabled, stable_id, 
     # Replacing the type does not delete unknown extensions or price metadata.
     if delivery != "pan":
         saved.pop("resource_match", None)
-    if delivery != "material":
+    if delivery != "redeem":
+        saved.pop("pool_id", None)
+    if delivery not in {"material", "redeem"} or (old and old["delivery"] != delivery):
         saved.pop("payload", None)
+    if delivery != "material":
         saved.pop("material", None)
     if delivery == "material":
         if material is None and resource and resource.get("delivery") == "material":
@@ -307,13 +342,26 @@ def configure_target(document, item_id, title, delivery, *, enabled, stable_id, 
                 raise FulfillmentConfigError("clarification_required", "未找到可绑定的网盘资料，请选择现有资源或通过手动页面补充")
         else:
             saved["resource_match"] = list(resource["tags"])
-    elif not resource or resource.get("delivery") != "redeem" or not resource.get("available"):
-        if not (not enabled and old and old["delivery"] == "redeem"):
-            raise FulfillmentConfigError("clarification_required", "当前没有可用卡密库存，请在手动页面补充库存")
+    else:
+        if not resource or resource.get("delivery") != "redeem" or not resource.get("available"):
+            if not (not enabled and old and old["delivery"] == "redeem"):
+                raise FulfillmentConfigError("clarification_required", "当前没有可用卡密库存，请在手动页面补充库存")
+        identifier = (resource or {}).get("pool_id", (old or {}).get("pool_id", DEFAULT_POOL_ID))
+        try:
+            saved["pool_id"] = pool_id(identifier)
+        except CardPoolError as exc:
+            raise FulfillmentConfigError("clarification_required", str(exc)) from exc
+        if resource is not None:
+            if resource.get("message"):
+                saved["payload"] = resource["message"]
+            elif saved["pool_id"] != (old or {}).get("pool_id", DEFAULT_POOL_ID):
+                saved.pop("payload", None)
     if old:
         comparable = {**saved, "id": old.get("id")}
         original = {**old, "id": old.get("id"), "item_ids": [item_id], "enabled": old.get("enabled", True)}
         original.pop("item_id", None)
+        if delivery == "redeem":
+            original.setdefault("pool_id", DEFAULT_POOL_ID)
         if comparable == original:
             # An unchanged setting does not need a new binding, even when the
             # source template is shared. Split only for an actual target edit.
@@ -388,31 +436,12 @@ class FulfillmentConfig:
         for tags, entries in sorted(groups.items()):
             resources.append({"key": "pan:" + digest(tags), "kind": "pan", "delivery": "pan", "name": " / ".join(entry["remark"] for entry in entries),
                               "tags": list(tags), "available": True, "count": len(entries), "version": digest(entries)})
-        codes = read_json(account_path(*root_args, "redeem_codes.json"))
-        manifest = {}
-        if codes is not None:
-            if not isinstance(codes, list):
-                raise FulfillmentConfigError("storage_unavailable", status_code=503)
-            for row in codes:
-                # Match DeliveryStore.import_inventory: redeem identity is the
-                # stripped code, not a label, payload, or card-pool display name.
-                if (not isinstance(row, dict) or not isinstance(row.get("code"), str) or not row["code"].strip()
-                        or ("used" in row and type(row["used"]) is not bool) or row["code"].strip() in manifest):
-                    raise FulfillmentConfigError("storage_unavailable", status_code=503)
-                manifest[row["code"].strip()] = row.get("used", False)
-        meta = read_json(account_path(*root_args, "card_pool.json"))
-        if meta is not None and (not isinstance(meta, dict) or not isinstance(meta.get("name", "兑换码池"), str)):
-            raise FulfillmentConfigError("storage_unavailable", status_code=503)
-        if codes is not None:
-            states = self._inventory_states(user_id, account_key)
-            # Preview the next import without performing it. New unused codes
-            # are usable even before the first redeem binding; durable used,
-            # reserved, or revoked codes can never be revived by used:false.
-            # DB-only codes were removed from the manifest and are not stock.
-            count = sum(not used and states.get(secret, "available") == "available"
-                        for secret, used in manifest.items())
-            resources.append({"key": "inventory:redeem", "kind": "inventory", "delivery": "redeem", "name": (meta or {}).get("name", "兑换码池"),
-                              "tags": [], "available": count > 0, "count": count, "version": digest([codes, states, meta])})
+        cards = self.read_cards(user_id, account_key)
+        pools, _ = inventory_projection(cards["registry"], cards["rows"], cards["durable"])
+        for pool in pools:
+            resources.append({"key": "inventory:" + pool["id"], "pool_id": pool["id"], "kind": "inventory", "delivery": "redeem", "name": pool["name"],
+                "tags": [], "available": pool["enabled"] and pool["available"] > 0, "count": pool["available"],
+                "version": digest([pool, cards["revision"], cards["durable"]])})
         for position, row in enumerate(products["types"]):
             delivery = row["delivery"]
             resource = {"key": f"template:{position}", "kind": "template", "delivery": delivery, "name": row.get("name", "已有发货模板"),
@@ -425,13 +454,32 @@ class FulfillmentConfig:
                 resource["available"] = bool(group)
                 resource["version"] = digest([row, group])
             else:
-                pool = next((item for item in resources if item["kind"] == "inventory"), None)
+                resource["pool_id"] = row.get("pool_id", DEFAULT_POOL_ID)
+                resource["message"] = row.get("payload", "")
+                pool = next((item for item in resources if item["kind"] == "inventory" and item["pool_id"] == resource["pool_id"]), None)
                 resource["available"] = bool(pool and pool["available"])
                 resource["version"] = digest([row, pool])
             resources.append(resource)
         return resources
 
+    def read_cards(self, user_id, account_key):
+        args = (self.storage, user_id, account_key)
+        meta = read_json(account_path(*args, "card_pool.json"))
+        codes = read_json(account_path(*args, "redeem_codes.json"))
+        try:
+            registry = registry_document(meta)
+            rows = manifest_rows(codes)
+            durable = self._inventory_rows(user_id, account_key)
+            inventory_projection(registry, rows, durable)
+        except CardPoolError as exc:
+            raise FulfillmentConfigError("storage_unavailable", "卡池或库存记录不一致，请核对后再操作", 503) from exc
+        return {"registry": registry, "rows": rows, "durable": durable,
+                "meta_document": meta, "codes_document": codes, "revision": digest([meta, codes])}
+
     def _inventory_states(self, user_id, account_key):
+        return {secret: row["status"] for secret, row in self._inventory_rows(user_id, account_key).items()}
+
+    def _inventory_rows(self, user_id, account_key):
         path = account_path(self.storage, user_id, account_key, "delivery_state.db")
         if not path.exists():
             return {}
@@ -444,7 +492,10 @@ class FulfillmentConfig:
             exists = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='inventory'").fetchone()
             if not exists:
                 return {}
-            return {row[0]: row[1] for row in con.execute("SELECT secret,status FROM inventory WHERE kind='redeem'")}
+            columns = {row[1] for row in con.execute("PRAGMA table_info(inventory)")}
+            selected = "pool_id" if "pool_id" in columns else "'redeem' AS pool_id"
+            return {row[0]: {"status": row[1], "pool_id": row[2]} for row in con.execute(
+                "SELECT secret,status," + selected + " FROM inventory WHERE kind='redeem'")}
         except sqlite3.Error as exc:
             raise FulfillmentConfigError("storage_unavailable", status_code=503) from exc
         finally:

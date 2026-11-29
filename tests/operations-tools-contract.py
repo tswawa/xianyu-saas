@@ -403,6 +403,25 @@ class ToolContracts(unittest.TestCase):
         self.assertEqual(updated["custom"], [1, 2])
         self.assertEqual(saved["types"][0], f.products["types"][0])
 
+    def test_enabling_redeem_cannot_replace_intro_from_another_template(self):
+        f = self.f
+        f.products["types"] = [
+            {"id": "original", "name": "原卡密模板", "delivery": "redeem", "pool_id": "redeem", "payload": "ORIGINAL-INTRO", "item_ids": ["101"], "enabled": False},
+            {"id": "other", "name": "另一卡密模板", "delivery": "redeem", "pool_id": "redeem", "payload": "OTHER-INTRO", "item_ids": ["102"], "enabled": True},
+        ]
+        f.write("products_config.json", f.products)
+        run = f.run("启用Python教程的卡密发货")
+        target = f.target(run)
+        resource = f.resource(run, "redeem", "另一卡密模板")
+        before = f.files()
+        self.error("tool_not_allowed", lambda: f.call(run, "delivery_configure", f.delivery_args(run, target, delivery="redeem", resource_ref=resource)))
+        self.assertEqual(f.files(), before)
+        inventory = f.resource(run, "redeem", "已有兑换码池")
+        f.call(run, "delivery_configure", f.delivery_args(run, target, delivery="redeem", resource_ref=inventory))
+        original = next(row for row in f.read("products_config.json")["types"] if row["id"] == "original")
+        self.assertTrue(original["enabled"])
+        self.assertEqual(original["payload"], "ORIGINAL-INTRO")
+
     def test_existing_material_resource_binds_without_exporting_payload(self):
         f = self.f
         run = f.run("给Python教程配置文字发货，用已有画画模板")

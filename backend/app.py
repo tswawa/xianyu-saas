@@ -30,7 +30,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, StrictStr
 
 from access import account_payload, has_permission, is_platform_admin, plan_for
 from account_storage import AccountStorage, AccountStorageError, AccountStorageRecoveryError, DEFAULT_ACCOUNT_ID, normalize_account_key
@@ -40,6 +40,9 @@ from fulfillment_config import (
     normalise_template_input, normalise_template_item_ids, template_public,
     upsert_template, remove_template, digest as fulfillment_digest, has_enabled_delivery,
 )
+from shop_lifecycle import ShopLifecycle, LifecycleRecorder
+from card_pools import (CardPoolError, DEFAULT_POOL_ID, pool_id, registry_document,
+                        manifest_document, merge_codes, inventory_projection)
 from ai_customer_service import AIServiceError, catgirl_preset, service as ai_service
 from ai_provider_adapters import provider_catalog
 from automation import (
@@ -113,14 +116,19 @@ from shop_sync import (
     SYNC_MAX_SECONDS,
     sync_status_payload,
 )
-from shop_sync_service import ShopConnectionCoordinator, ShopSyncPersistenceError, run_shop_sync_inner
+from shop_sync_service import (
+    ShopConnectionCoordinator, ShopSyncPersistenceError, ShopIdentityError,
+    check_shop_identity, run_shop_sync_inner,
+)
 from version import RELEASE_CHANNEL, local_release_notes, version_payload
+from release_notice import release_notice_payload
 from update_api import UpdateAPI
 from update_probe import ProbeCoordinator, ProbeError
 from update_maintenance import MaintenanceWatcher, maintenance_active, read_maintenance
 from user_ai_connection import UserAIConnections
 from operations import OperationsService, OperationsError
 from xianyu_login import XianyuLoginError, XianyuLoginManager
+from xianyu_browser_session import create_login_session
 from runtime_settings import RuntimeSettings, RuntimeSettingsError
 from shop_resources import ShopResources
 import bot_manager as worker_manager
@@ -363,6 +371,8 @@ _api_process_lock = _acquire_api_process_lock()
 db = DB()
 _qr_connections = ShopConnectionCoordinator(db)
 qr_logins = XianyuLoginManager(
+    session_factory=create_login_session,
+    request_timeout=15,
     acquire_hook=_qr_connections.acquire_qr,
     renew_hook=_qr_connections.renew,
     release_hook=_qr_connections.release,
@@ -414,12 +424,17 @@ def _shop_resource_monitor(user_id: int, account_key: str) -> dict:
     }
 
 
+shop_lifecycle = ShopLifecycle(db)
+lifecycle_recorder = LifecycleRecorder(shop_lifecycle, worker_manager.managed_resource_snapshot,
+    worker_manager._expected_worker_pid, read_secret)
+worker_manager.configure_runtime_observer(lifecycle_recorder.checkpoint)
 shop_resources = ShopResources(
     db,
     runtime_settings,
     worker_manager.managed_resource_snapshot,
     worker_manager._expected_worker_pid,
     monitor=_shop_resource_monitor,
+    lifecycle=lifecycle_recorder.public_projection,
 )
 def _probe_interval_seconds():
     try:
@@ -1099,6 +1114,38 @@ class Auth:
         return _request_token(request, authorization)
 
 
+class ReleaseNoticeAcknowledgementIn(BaseModel):
+    version: StrictStr
+    acknowledged: StrictBool
+
+    class Config:
+        extra = "forbid"
+
+
+@app.get("/api/version/notice")
+def get_release_notice(response: Response, user=Depends(Auth.current_user)):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return release_notice_payload(db, user["id"])
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        raise HTTPException(503, detail={"code": "release_notice_unavailable", "message": "更新内容暂时无法读取，请稍后重试"}) from None
+
+
+@app.post("/api/version/notice/acknowledge")
+def acknowledge_release_notice(body: ReleaseNoticeAcknowledgementIn, response: Response, user=Depends(Auth.current_user)):
+    response.headers["Cache-Control"] = "no-store"
+    current_version = version_payload()["version"]
+    if body.version != current_version:
+        raise HTTPException(409, detail={"code": "release_notice_version_changed", "message": "版本已变化，请重新查看本次更新内容"})
+    if body.acknowledged is not True:
+        raise HTTPException(400, "请明确确认已知晓本次更新")
+    try:
+        db.acknowledge_release_notice(user["id"], current_version)
+    except (ValueError, sqlite3.Error):
+        raise HTTPException(503, detail={"code": "release_notice_save_failed", "message": "确认未保存，请重试"}) from None
+    return {"ok": True, "version": current_version, "acknowledged": True}
+
+
 @app.get("/api/version")
 def get_version(user=Depends(Auth.current_user)):
     channel = RELEASE_CHANNEL
@@ -1492,8 +1539,17 @@ class CookiesIn(BaseModel):
     cookies: str
 
 
+class XianyuLoginDecisionIn(BaseModel):
+    keep_login: StrictBool
+
+    class Config:
+        extra = "forbid"
+
+
 class XianyuLoginCompleteIn(BaseModel):
     login_id: str
+    target_account_key: str | None = None
+    create_shop: StrictBool = False
 
     class Config:
         extra = "forbid"
@@ -1545,6 +1601,8 @@ class TemplateItemIn(BaseModel):
     delivery: str = ""
     item_ids: list | None = None
     resource_match: list | None = None
+    pool_id: str | None = None
+    payload: str | None = None
     enabled: bool | None = None
 
     class Config:
@@ -1559,6 +1617,9 @@ class CardsIn(BaseModel):
     name: str = ""
     note: str = ""
     codes: list = []
+    pool_id: str | None = None
+    expected_revision: str | None = None
+    pause_and_resume: StrictBool = False
 
     class Config:
         extra = "forbid"
@@ -2572,6 +2633,9 @@ def _shop_sync_http_error(error: ShopSyncError) -> HTTPException:
         "sync_timeout": 504,
         "platform_error": 503,
         "network_error": 503,
+        "shop_identity_mismatch": 409,
+        "shop_already_connected": 409,
+        "shop_identity_unconfirmed": 409,
     }.get(error.code, 503)
     detail = sync_status_payload(error.code, str(error))
     detail["retryable"] = error.code not in {
@@ -2579,7 +2643,12 @@ def _shop_sync_http_error(error: ShopSyncError) -> HTTPException:
         "cookie_incomplete",
         "cookie_expired",
         "account_restricted",
+        "shop_identity_mismatch",
+        "shop_already_connected",
+        "shop_identity_unconfirmed",
     }
+    if isinstance(error, ShopIdentityError):
+        detail["target_account_key"] = error.target_account_key
     headers = None
     if error.retry_after is not None:
         detail["retry_after"] = int(error.retry_after)
@@ -2622,11 +2691,13 @@ def _xianyu_login_http_error(error: XianyuLoginError) -> HTTPException:
         "login_confirm_failed": 502,
         "mtop_context_failed": 502,
         "qr_cookie_incomplete": 422,
+        "login_verification_required": 409,
         "network_error": 503,
         "platform_error": 502,
     }
     code = error.code
-    detail = {"code": code, "message": error.message, "retryable": code not in {"invalid_request"}}
+    detail = {"code": code, "message": error.message,
+              "retryable": code not in {"invalid_request", "login_verification_required"}}
     headers = None
     if error.retry_after is not None:
         detail["retry_after"] = int(error.retry_after)
@@ -2641,6 +2712,7 @@ def _run_shop_sync_inner(
     account=None,
     before_replace_persist=None,
     connection_lease=None,
+    credential_snapshot=None,
 ) -> dict:
     try:
         return run_shop_sync_inner(
@@ -2660,6 +2732,8 @@ def _run_shop_sync_inner(
             lease_owner_prefix="api",
             before_replace_persist=before_replace_persist,
             connection_lease=connection_lease,
+            credential_snapshot=credential_snapshot,
+            authorization_observer=shop_lifecycle.authorization_committed,
         )
     except ShopSyncError as error:
         raise _shop_sync_http_error(error) from None
@@ -2674,6 +2748,7 @@ def _run_shop_sync(
     account=None,
     before_replace_persist=None,
     connection_lease=None,
+    credential_snapshot=None,
 ) -> dict:
     """Run one sync through a durable, account-scoped idempotent job."""
     try:
@@ -2684,6 +2759,12 @@ def _run_shop_sync(
     account = account or db.ensure_default_shop_account(user_id)
     if account is None:
         raise HTTPException(503, "店铺账号状态不可用，请稍后重试")
+    try:
+        from shop_sync import account_ref
+        _, candidate_values = parse_cookie_header(normalized)
+        check_shop_identity(db, read_secret, load_verified_snapshot, user_id, account, account_ref(candidate_values))
+    except ShopSyncError as error:
+        raise _shop_sync_http_error(error) from None
     fingerprint = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
     if replace_cookie:
         idempotency_key = f"replace:{fingerprint}"
@@ -2759,6 +2840,7 @@ def _run_shop_sync(
             account,
             before_replace_persist=before_replace_persist,
             connection_lease=connection_lease,
+            credential_snapshot=credential_snapshot,
         )
     except HTTPException as error:
         detail = error.detail if isinstance(error.detail, dict) else {}
@@ -4909,6 +4991,23 @@ def xianyu_login_qr(
     )
 
 
+@app.get("/api/bot/login/{login_id}/verification.png")
+def xianyu_login_verification_image(
+    login_id: str,
+    user=Depends(Auth.current_user),
+    account=Depends(current_shop_account),
+):
+    _require_permission(user, "shop.configure")
+    try:
+        image = qr_logins.verification_image(user["id"], login_id, str(account["account_key"]))
+    except XianyuLoginError as error:
+        raise _xianyu_login_http_error(error) from None
+    return Response(content=image, media_type="image/png", headers={
+        "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
 @app.get("/api/bot/login/{login_id}/status")
 def xianyu_login_status(
     login_id: str,
@@ -4947,8 +5046,10 @@ def _qr_complete_http_error(error, user_id, login_id, account_key):
     delay = detail.get("retry_after")
     code = detail.get("code")
     temporary = code in {"sync_cooldown", "risk_cooldown", "sync_busy"}
+    identity_choice = code in {"shop_identity_mismatch", "shop_already_connected"}
+    confirmed_is_usable = state["can_retry_login"]
     state["can_retry_login"] = bool(
-        temporary and state["can_retry_login"] and type(delay) is int
+        temporary and confirmed_is_usable and type(delay) is int
         and 0 <= delay < state["login_expires_in"]
     )
     # Short, self-clearing contention is safe for the UI to retry once by
@@ -4958,9 +5059,10 @@ def _qr_complete_http_error(error, user_id, login_id, account_key):
         and type(delay) is int and 0 <= delay <= 8
     )
     detail.update(state)
+    detail["can_choose_shop"] = bool(identity_choice and confirmed_is_usable)
     if not temporary and detail.get("code") not in {
         "login_busy", "login_not_confirmed", "network_error", "platform_error",
-        "platform_busy", "sync_timeout",
+        "platform_busy", "sync_timeout", "shop_identity_mismatch", "shop_already_connected",
     }:
         try:
             if account_key == "default":
@@ -4972,6 +5074,24 @@ def _qr_complete_http_error(error, user_id, login_id, account_key):
     return HTTPException(error.status_code, detail=detail, headers=error.headers)
 
 
+@app.post("/api/bot/login/{login_id}/confirm")
+def confirm_xianyu_keep_login(
+    login_id: str,
+    body: XianyuLoginDecisionIn,
+    user=Depends(Auth.current_user),
+    account=Depends(current_shop_account),
+):
+    _require_permission(user, "shop.configure")
+    try:
+        return qr_logins.confirm_keep_login(
+            user["id"], login_id, body.keep_login, str(account["account_key"]),
+        )
+    except XianyuLoginError as error:
+        raise _xianyu_login_http_error(error) from None
+    except ShopSyncError as error:
+        raise _shop_sync_http_error(error) from None
+
+
 @app.post("/api/bot/login/complete")
 def complete_xianyu_login(
     body: XianyuLoginCompleteIn,
@@ -4980,14 +5100,9 @@ def complete_xianyu_login(
 ):
     _require_permission(user, "shop.configure")
     account_key = str(account["account_key"])
+    source_account_id = int(account["id"])
     worker_paused = False
-    # Re-arm the default-on runtime before the verified replace runs so its
-    # completion path can resume the worker and clear any stale auth status
-    # (for example after an explicit disconnect set auto_resume=0).
-    try:
-        db.set_worker_auto_resume(user["id"], account["id"], 1)
-    except Exception:
-        pass
+    created_account = None
 
     def pause_worker_after_verification():
         nonlocal worker_paused
@@ -4995,6 +5110,7 @@ def complete_xianyu_login(
             qr_logins.connection_lease(user["id"], body.login_id, account_key)
         _pause_account_worker_for_login_replace(user["id"], account)
         worker_paused = True
+        db.set_worker_auto_resume(user["id"], account["id"], 1)
         if callable(getattr(qr_logins, "connection_lease", None)):
             qr_logins.connection_lease(user["id"], body.login_id, account_key)
 
@@ -5007,19 +5123,54 @@ def complete_xianyu_login(
     except XianyuLoginError as error:
         raise _qr_complete_http_error(error, user["id"], body.login_id, account_key) from None
 
+    def select_destination():
+        nonlocal account, created_account
+        if body.create_shop and body.target_account_key is not None:
+            raise HTTPException(400, "只能选择接入已有店铺或添加新店铺")
+        if body.create_shop:
+            _, values = parse_cookie_header(cookie_header)
+            from shop_sync import account_ref
+            try:
+                check_shop_identity(db, read_secret, load_verified_snapshot, user["id"], account, account_ref(values))
+            except ShopIdentityError as error:
+                if error.code != "shop_identity_mismatch" or error.target_account_key:
+                    raise
+            else:
+                raise HTTPException(400, "这个账号属于当前店铺，不需要添加新店铺")
+            created = create_shop_account(ShopAccountIn(), user)
+            created_account = db.get_shop_account(user["id"], account_key=created["account"]["key"])
+            account = created_account
+        elif body.target_account_key is not None:
+            try:
+                key = normalize_account_key(body.target_account_key)
+            except ValueError:
+                raise HTTPException(404, "店铺不存在") from None
+            destination = db.get_shop_account(user["id"], account_key=key)
+            if destination is None or not destination["enabled"]:
+                raise HTTPException(404, "店铺不存在或已停用")
+            account = destination
+
     def run_complete_sync():
         lease_reader = getattr(qr_logins, "connection_lease", None)
-        lease = lease_reader(user["id"], body.login_id, account_key) if callable(lease_reader) else None
-        return _run_shop_sync(
-            user["id"],
-            cookie_header,
-            replace_cookie=True,
-            account=account,
-            before_replace_persist=pause_worker_after_verification,
-            connection_lease=lease,
-        )
+        source_lease = lease_reader(user["id"], body.login_id, account_key) if callable(lease_reader) else None
+        snapshot_reader = getattr(qr_logins, "credential_snapshot", None)
+        credentials = snapshot_reader(user["id"], body.login_id, account_key) if callable(snapshot_reader) else None
+        target_lease = None
+        if int(account["id"]) != source_account_id:
+            target_lease = _qr_connections.acquire_qr(user["id"], str(account["account_key"]),
+                f"login-target:{uuid.uuid4().hex}", SYNC_MAX_SECONDS + 180)
+        try:
+            return _run_shop_sync(
+                user["id"], cookie_header, replace_cookie=True, account=account,
+                before_replace_persist=pause_worker_after_verification,
+                connection_lease=target_lease or source_lease, credential_snapshot=credentials,
+            )
+        finally:
+            if target_lease is not None:
+                _qr_connections.release(target_lease)
 
     try:
+        select_destination()
         try:
             snapshot = run_complete_sync()
         except ShopSyncError as retryable:
@@ -5056,6 +5207,8 @@ def complete_xianyu_login(
                 qr_logins.finish_consume(user["id"], body.login_id, False, account_key)
         except XianyuLoginError:
             pass
+        if created_account is not None and db.remove_unconfigured_shop_account(user["id"], created_account["id"]):
+            _discard_new_account_storage(user["id"], str(created_account["account_key"]))
         raise _qr_complete_http_error(error, user["id"], body.login_id, account_key) from None
 
     try:
@@ -5072,6 +5225,10 @@ def complete_xianyu_login(
         else:
             qr_logins.clear_user(user["id"], preserve_cooldown=True, account_key=account_key)
     payload = _shop_sync_payload(snapshot)
+    _, login_cookies = parse_cookie_header(cookie_header)
+    payload["long_login_present"] = all(login_cookies.get(name) for name in (
+        "havana_lgc_exp", "havana_lgc2_77", "_hvn_lgc_",
+    ))
     payload.update({
         "login_id": body.login_id,
         "status": "connected",
@@ -5154,37 +5311,22 @@ def save_codes(
         account_key = str(account["account_key"])
         if bot_status(user["id"], account_key).get("running"):
             raise HTTPException(409, "请先暂停自动客服，再修改卡密库存")
-        return _save_codes_locked(body, user, account)
+        return _save_codes_locked(body, user, account, lease_key)
     finally:
         _release_account_lease(lease_key, lease_owner)
 
 
-def _save_codes_locked(body: CodesIn, user, account):
+def _save_codes_locked(body: CodesIn, user, account, lease=None):
     if not isinstance(body.codes, list) or not body.codes or len(body.codes) > 20000:
         raise HTTPException(400, "码列表格式错误")
-    cleaned = []
-    seen = set()
-    for item in body.codes:
-        code = str(item.get("code", "")).strip() if isinstance(item, dict) else str(item).strip()
-        if not code or len(code) > 512 or code in seen:
-            continue
-        seen.add(code)
-        cleaned.append(
-            {
-                "code": code,
-                "value": 5,
-                "used": bool(item.get("used", False)) if isinstance(item, dict) else False,
-            }
-        )
-    if not cleaned:
-        raise HTTPException(400, "没有有效码")
-    write_secret(
-        user["id"],
-        "redeem_codes.json",
-        json.dumps(cleaned, ensure_ascii=False),
-        str(account["account_key"]),
-    )
-    return {"ok": True, "codes": len(cleaned)}
+    state = _read_cards_state(user["id"], str(account["account_key"]))
+    pool = next((row for row in state["registry"]["pools"] if row["id"] == DEFAULT_POOL_ID), None)
+    if pool is None:
+        raise HTTPException(404, "默认卡密池不存在")
+    _save_cards_locked(CardsIn(name=pool["name"], note=pool["note"], codes=body.codes), user, account, lease=lease)
+    # Legacy callers still receive a count, but imports cannot delete another
+    # pool or revive old stock by replacing the entire shop manifest.
+    return {"ok": True, "codes": len({str(item.get("code", "") if isinstance(item, dict) else item).strip() for item in body.codes})}
 
 
 @app.put("/api/bot/products")
@@ -5251,6 +5393,14 @@ def _save_products_locked(body: ProductsIn, user, account, lease=None):
             raise HTTPException(400, "每个商品类型至少需要一个商品 ID")
         item["item_ids"] = clean_ids
         item.pop("item_id", None)
+        if item["delivery"] == "redeem":
+            try:
+                item["pool_id"] = pool_id(item.get("pool_id", DEFAULT_POOL_ID))
+            except CardPoolError as error:
+                raise HTTPException(400, str(error)) from error
+            cards = _read_cards_state(user["id"], account_key)
+            if not any(row["id"] == item["pool_id"] and row["enabled"] for row in cards["registry"]["pools"]):
+                raise HTTPException(400, "请选择当前店铺有效的卡密池")
         if item["delivery"] == "pan":
             tags = item.get("resource_match")
             if not isinstance(tags, list) or not tags or not all(isinstance(tag, str) and tag.strip() for tag in tags):
@@ -5265,10 +5415,10 @@ def _save_products_locked(body: ProductsIn, user, account, lease=None):
 
 
 def _delivery_template_targets(products, types):
-    """Return only the redeem/pan delivery templates (material is separate)."""
+    """Delivery templates include fixed private materials as well as stock resources."""
     if not isinstance(products, dict) or not isinstance(types, list):
         return []
-    return [item for item in types if isinstance(item, dict) and item.get("delivery") in {"redeem", "pan"}]
+    return [item for item in types if isinstance(item, dict) and item.get("delivery") in {"redeem", "pan", "material"}]
 
 
 def _normalise_template_item_ids(raw, snapshot, preserved_item_ids=None):
@@ -5305,6 +5455,32 @@ def get_templates(
         for item in _delivery_template_targets(document, document.get("types", []))
     ]
     return {"templates": templates}
+
+
+@app.get("/api/bot/templates/resources")
+def get_template_resources(user=Depends(Auth.current_user), account=Depends(current_shop_account)):
+    _require_permission(user, "fulfillment.manage")
+    try:
+        resources = fulfillment_config.resources(user["id"], str(account["account_key"]))
+    except FulfillmentConfigError as error:
+        raise HTTPException(error.status_code, str(error)) from error
+    return {"resources": [{key: row[key] for key in ("key", "name", "delivery", "tags", "available")}
+        for row in resources if row["kind"] == "pan"]}
+
+
+@app.get("/api/bot/templates/{template_id}")
+def get_template_detail(template_id: str, response: Response, user=Depends(Auth.current_user), account=Depends(current_shop_account)):
+    _require_permission(user, "fulfillment.manage")
+    document = _read_products_document(user["id"], str(account["account_key"]))
+    matches = [row for row in document["types"] if str(row.get("id") or "") == template_id]
+    if len(matches) != 1:
+        raise HTTPException(404, "发货模板不存在")
+    row = matches[0]
+    result = _template_public(row)
+    if row["delivery"] in {"material", "redeem"}:
+        result["payload"] = row.get("payload", row.get("material", ""))
+    response.headers["Cache-Control"] = "no-store"
+    return {"template": result}
 
 
 @app.put("/api/bot/templates")
@@ -5348,6 +5524,14 @@ def _save_template_locked(body: TemplateIn, user, account, lease=None):
             new_id=f"template-{uuid.uuid4().hex[:8]}")
     except FulfillmentConfigError as error:
         raise HTTPException(error.status_code, str(error)) from error
+    if persisted["delivery"] == "redeem":
+        cards = _read_cards_state(user["id"], account_key)
+        if not any(row["id"] == persisted["pool_id"] and (row["enabled"] or not persisted["enabled"]) for row in cards["registry"]["pools"]):
+            raise HTTPException(400, "请选择当前店铺有效的卡密池")
+    if persisted["delivery"] == "pan" and persisted["enabled"]:
+        resources = get_template_resources(user, account)["resources"]
+        if not any(set(row["tags"]) == set(persisted["resource_match"]) and row["available"] for row in resources):
+            raise HTTPException(400, "当前店铺没有匹配的可用网盘资源")
     _write_products_document(user["id"], account_key, updated, before=document,
         ensure_current=lambda: _ensure_fulfillment_write(user, account, lease))
     return {"ok": True, "template": _template_public(persisted)}
@@ -5389,171 +5573,135 @@ def _delete_template_locked(template_id: str, user, account, lease=None):
     return {"ok": True}
 
 
+def _read_cards_state(user_id: int, account_key: str) -> dict:
+    try:
+        return fulfillment_config.read_cards(user_id, account_key)
+    except FulfillmentConfigError as error:
+        raise HTTPException(error.status_code, str(error)) from error
+
+
 def _read_codes(user_id: int, account_key: str) -> list:
-    raw = read_secret(user_id, "redeem_codes.json", account_key)
-    if not raw:
-        return []
-    try:
-        payload = json.loads(raw)
-    except (TypeError, ValueError):
-        return []
-    if not isinstance(payload, list):
-        return []
-    return payload
+    return _read_cards_state(user_id, account_key)["rows"]
 
 
-def _read_card_pool_meta(user_id: int, account_key: str) -> dict:
-    raw = read_secret(user_id, "card_pool.json", account_key)
-    if not raw:
-        return {"name": "兑换码池", "note": ""}
-    try:
-        payload = json.loads(raw)
-    except (TypeError, ValueError):
-        return {"name": "兑换码池", "note": ""}
-    if not isinstance(payload, dict):
-        return {"name": "兑换码池", "note": ""}
-    name = str(payload.get("name") or "").strip() or "兑换码池"
-    note = str(payload.get("note") or "").strip()
-    return {"name": name[:120], "note": note[:500]}
-
-
-def _cards_payload(
-    codes: list,
-    name: str = "兑换码池",
-    note: str = "",
-    runtime_counts: dict | None = None,
-) -> dict:
-    valid = [item for item in codes if isinstance(item, dict) and item.get("code")]
-    if runtime_counts is None:
-        total = len(valid)
-        available = sum(1 for item in valid if not item.get("used"))
-        reserved = 0
-        used = total - available
-    else:
-        available = int(runtime_counts.get("available", 0))
-        reserved = int(runtime_counts.get("reserved", 0))
-        used = int(runtime_counts.get("delivered", 0)) + int(runtime_counts.get("legacy_used", 0))
-        total = available + reserved + used
-    pool = {
-        "id": "redeem",
-        "name": name,
-        "note": note,
-        "total": total,
-        "available": available,
-        "used": used,
-        "enabled": True,
-    }
-    stats = {
-        "pools": 1,
-        "total": total,
-        "available": available,
-        "reserved": reserved,
-        "used": used,
-    }
-    return {"pool": pool, "stats": stats}
+def _cards_payload(state: dict, selected_id: str = DEFAULT_POOL_ID) -> dict:
+    pools, stats = inventory_projection(state["registry"], state["rows"], state["durable"])
+    fields = ("id", "name", "note", "enabled", "total", "available", "reserved", "used", "quarantined")
+    pools = [{key: row[key] for key in fields} for row in pools]
+    selected = next((row for row in pools if row["id"] == selected_id), pools[0] if pools else None)
+    return {"pool": selected, "pools": pools, "stats": stats, "revision": state["revision"]}
 
 
 @app.get("/api/bot/cards")
-def get_cards(
-    user=Depends(Auth.current_user),
-    account=Depends(current_shop_account),
-):
+def get_cards(user=Depends(Auth.current_user), account=Depends(current_shop_account)):
     _require_permission(user, "fulfillment.manage")
+    return _cards_payload(_read_cards_state(user["id"], str(account["account_key"])))
+
+
+def _prepare_cards_save(body: CardsIn, user, account, *, create=False):
+    state = _read_cards_state(user["id"], str(account["account_key"]))
+    expected = getattr(body, "expected_revision", None)
+    if expected is not None and expected != state["revision"]:
+        raise HTTPException(409, detail={"code": "cards_revision_conflict", "message": "卡池已变化，请重新读取后保存"})
+    try:
+        registry = registry_document(state["registry"])
+        identifier = "pool-" + uuid.uuid4().hex[:16] if create else pool_id(getattr(body, "pool_id", None) or DEFAULT_POOL_ID)
+        if create and getattr(body, "pool_id", None) is not None:
+            raise CardPoolError(message="新卡池不能覆盖已有标识")
+        previous = next((row for row in registry["pools"] if row["id"] == identifier), None)
+        if previous is None and not create:
+            raise CardPoolError("pool_not_found", "卡密池不存在", 404)
+        saved = {**(previous or {}), "id": identifier, "name": body.name, "note": body.note, "enabled": (previous or {}).get("enabled", True)}
+        if previous is None:
+            registry["pools"].append(saved)
+        else:
+            registry["pools"][registry["pools"].index(previous)] = saved
+        registry = registry_document(registry)
+        rows = merge_codes(state["rows"], body.codes, identifier, state["durable"])
+        document = manifest_document(rows, state["codes_document"])
+        encoded = json.dumps(document, ensure_ascii=False)
+        if len(encoded.encode("utf-8")) > 16 * 1024 * 1024:
+            raise CardPoolError(message="卡密清单超过安全读取上限，请先核对库存归档")
+    except CardPoolError as error:
+        raise HTTPException(error.status_code, detail={"code": error.code, "message": str(error)}) from error
+    return {"state": state, "registry": registry, "rows": rows, "codes_text": encoded,
+            "id": identifier, "inventory_changed": rows != state["rows"]}
+
+
+def _save_cards_locked(body: CardsIn, user, account, *, plan=None, lease=None):
     account_key = str(account["account_key"])
-    codes = _read_codes(user["id"], account_key)
-    meta = _read_card_pool_meta(user["id"], account_key)
-    runtime_counts = (
-        records.inventory_counts(user["id"], "redeem", account_key)
-        if bot_status(user["id"], account_key).get("running")
-        else None
-    )
-    return _cards_payload(
-        codes,
-        name=meta["name"],
-        note=meta["note"],
-        runtime_counts=runtime_counts,
-    )
+    plan = plan or _prepare_cards_save(body, user, account)
+    if _read_cards_state(user["id"], account_key)["revision"] != plan["state"]["revision"]:
+        raise HTTPException(409, detail={"code": "cards_revision_conflict", "message": "卡池已变化，本次未覆盖"})
+    names = ("card_pool.json", "redeem_codes.json") if plan["inventory_changed"] else ("card_pool.json",)
+    try:
+        with AccountStorage().compensating_write(user["id"], account_key, names) as write:
+            if lease is not None:
+                _ensure_fulfillment_write(user, account, lease)
+            # Publish the registry first. An interrupted first import can leave
+            # an empty named pool, never secret stock without its pool identity.
+            write("card_pool.json", json.dumps(plan["registry"], ensure_ascii=False))
+            if plan["inventory_changed"]:
+                if lease is not None:
+                    _ensure_fulfillment_write(user, account, lease)
+                write("redeem_codes.json", plan["codes_text"])
+            if lease is not None:
+                _ensure_fulfillment_write(user, account, lease)
+    except AccountStorageRecoveryError as error:
+        raise HTTPException(503, "卡密保存失败且旧数据未能恢复，请人工核对卡池文件后再操作") from error
+    except (OSError, AccountStorageError) as error:
+        raise HTTPException(503, "卡密保存失败，请稍后重试") from error
+    return {"ok": True, **_cards_payload(_read_cards_state(user["id"], account_key), plan["id"])}
+
+
+def _save_card_request(body: CardsIn, user, account, *, create=False):
+    _require_permission(user, "fulfillment.manage")
+    lease, owner = _acquire_account_lease("worker-control", user, account, lease_seconds=45,
+        busy_message="自动客服状态正在变更，请稍后重试", unavailable_message="卡密状态暂时不可用，请稍后重试")
+    paused = False
+    resume = False
+    resume_error = False
+    result = None
+    try:
+        _ensure_fulfillment_write(user, account, lease)
+        plan = _prepare_cards_save(body, user, account, create=create)
+        running = bot_status(user["id"], str(account["account_key"])).get("running")
+        if running and plan["inventory_changed"]:
+            if not body.pause_and_resume:
+                raise HTTPException(409, detail={"code": "worker_pause_required", "message": "请确认暂停自动客服保存，完成后按原模式恢复"})
+            runtime = db.get_worker_runtime(user["id"], account["id"])
+            if runtime is None:
+                raise HTTPException(503, "自动客服运行意图不可安全读取，本次未保存")
+            resume = runtime["desired_state"] == "running"
+            mode = str(runtime["mode"] or "rules")
+            confirmed, reason = _stop_account_worker_locked(user["id"], account, "cards_import", lease, preserve_desired_running=True)
+            if not confirmed:
+                raise HTTPException(503, "自动客服尚未确认停止，本次未修改库存")
+            paused = True
+        try:
+            result = _save_cards_locked(body, user, account, plan=plan, lease=lease)
+        finally:
+            if paused and resume:
+                try:
+                    _start_account_worker_locked(user, account, mode, lease, validate_configuration=False, automatic=True)
+                except (HTTPException, OSError, RuntimeError, sqlite3.Error):
+                    resume_error = True
+        if paused:
+            result["worker"] = {"paused": True, "resumed": resume and not resume_error, "desired_running": resume,
+                                "code": "worker_resume_failed" if resume_error else ""}
+        return result
+    finally:
+        _release_account_lease(lease, owner)
+
+
+@app.post("/api/bot/cards")
+def create_card_pool(body: CardsIn, user=Depends(Auth.current_user), account=Depends(current_shop_account)):
+    return _save_card_request(body, user, account, create=True)
 
 
 @app.put("/api/bot/cards")
-def save_cards(
-    body: CardsIn,
-    user=Depends(Auth.current_user),
-    account=Depends(current_shop_account),
-):
-    _require_permission(user, "fulfillment.manage")
-    lease_key, lease_owner = _acquire_account_lease(
-        "worker-control",
-        user,
-        account,
-        lease_seconds=45,
-        busy_message="自动客服状态正在变更，请稍后重试",
-        unavailable_message="卡密状态暂时不可用，请稍后重试",
-    )
-    try:
-        account_key = str(account["account_key"])
-        if bot_status(user["id"], account_key).get("running"):
-            raise HTTPException(409, "请先暂停自动客服，再修改卡密库存")
-        return _save_cards_locked(body, user, account)
-    finally:
-        _release_account_lease(lease_key, lease_owner)
-
-
-def _save_cards_locked(body: CardsIn, user, account):
-    account_key = str(account["account_key"])
-    name = str(body.name or "").strip()
-    if not name:
-        raise HTTPException(400, "卡池名称必填")
-    if len(name) > 120:
-        raise HTTPException(400, "卡池名称最多 120 字")
-    note = str(body.note or "").strip()
-    if len(note) > 500:
-        raise HTTPException(400, "卡池备注最多 500 字")
-    raw_codes = body.codes
-    if not isinstance(raw_codes, list) or len(raw_codes) > 20000:
-        raise HTTPException(400, "码列表数量无效（最多 20000）")
-    cleaned = {}
-    for item in _read_codes(user["id"], account_key):
-        if not isinstance(item, dict):
-            continue
-        existing_code = str(item.get("code") or "").strip()
-        if existing_code:
-            cleaned[existing_code] = {
-                "code": existing_code,
-                "value": 5,
-                "used": bool(item.get("used", False)),
-            }
-    for item in raw_codes:
-        if isinstance(item, dict):
-            code = str(item.get("code") or "").strip()
-            used = bool(item.get("used", False))
-        else:
-            code = str(item).strip()
-            used = False
-        if not code:
-            continue
-        if len(code) > 512:
-            raise HTTPException(400, "单个兑换码最多 512 字符")
-        cleaned[code] = {"code": code, "value": 5, "used": used}
-    codes = list(cleaned.values())
-    # An empty code list means "rename/metadata only": keep the existing
-    # inventory. Creating a new empty pool is allowed and matches the demo.
-    if not codes:
-        codes = _read_codes(user["id"], account_key)
-    try:
-        with AccountStorage().compensating_write(
-            user["id"], account_key, ("redeem_codes.json", "card_pool.json")
-        ) as write:
-            write("redeem_codes.json", json.dumps(codes, ensure_ascii=False))
-            write("card_pool.json", json.dumps({"name": name, "note": note}, ensure_ascii=False))
-    except AccountStorageRecoveryError as error:
-        raise HTTPException(
-            503, "卡密保存失败且旧数据未能恢复，请人工核对卡池文件后再操作"
-        ) from error
-    except (OSError, AccountStorageError) as error:
-        raise HTTPException(503, "卡密保存失败，请稍后重试") from error
-    payload = _cards_payload(codes, name=name, note=note)
-    return {"ok": True, **payload}
+def save_cards(body: CardsIn, user=Depends(Auth.current_user), account=Depends(current_shop_account)):
+    return _save_card_request(body, user, account)
 
 
 _DEFAULT_QUICK_REPLIES = [
@@ -6996,6 +7144,7 @@ def start_services():
     update_probe.start()
     if not maintenance_active():
         restore_desired_workers()
+    lifecycle_recorder.start()
     if _watchdog_thread is None:
         _watchdog_thread = start_watchdog(
             lambda uid: db.get_user_by_id(uid)["expires_at"] if db.get_user_by_id(uid) else None,
@@ -7009,6 +7158,7 @@ def shutdown_services():
     update_api.stop()
     maintenance_watcher.stop()
     qr_logins.shutdown()
+    lifecycle_recorder.stop()
     shutdown_all()
     _services_started = False
 

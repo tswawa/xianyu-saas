@@ -1,0 +1,28 @@
+[Unit]
+Description=Optional official browser login for Xianyu SaaS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xianyu-saas
+Group=xianyu-saas
+EnvironmentFile=/etc/xianyu-saas-browser.env
+ExecStartPre=!/usr/bin/install -d -m 1777 /tmp/.X11-unix
+ExecStart=/opt/xianyu-saas-auth-browser/.venv/bin/python -B -m auth_browser.browser_service
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/xianyu-saas/browser-login
+NoNewPrivileges=no
+RestrictNamespaces=no
+MemoryMax=1G
+TasksMax=256
+CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target

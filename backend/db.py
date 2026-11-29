@@ -251,6 +251,12 @@ class DB:
                 );
                 CREATE INDEX IF NOT EXISTS idx_attention_acknowledgements_updated
                     ON attention_acknowledgements(updated_at);
+                CREATE TABLE IF NOT EXISTS release_notice_acknowledgements (
+                    user_id INTEGER NOT NULL,
+                    version TEXT NOT NULL,
+                    acknowledged_at REAL NOT NULL,
+                    PRIMARY KEY(user_id, version)
+                );
                 CREATE TABLE IF NOT EXISTS bootstrap_state (
                     singleton_id INTEGER PRIMARY KEY CHECK(singleton_id = 1),
                     state TEXT NOT NULL,
@@ -1540,6 +1546,38 @@ class DB:
                 (int(user_id), int(row["account_id"])),
             ).fetchone()
 
+    def release_notice_acknowledged_at(self, user_id, version):
+        with self._lock:
+            row = self.con.execute(
+                "SELECT acknowledged_at FROM release_notice_acknowledgements WHERE user_id=? AND version=?",
+                (int(user_id), str(version)),
+            ).fetchone()
+            return float(row[0]) if row is not None else None
+
+    def acknowledge_release_notice(self, user_id, version):
+        version = str(version)
+        if not version or len(version) > 80 or any(ord(char) < 32 for char in version):
+            raise ValueError("invalid release version")
+        with self._lock:
+            try:
+                self.con.execute(
+                    """INSERT INTO release_notice_acknowledgements(user_id,version,acknowledged_at)
+                    SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM users WHERE id=? AND disabled_at IS NULL)
+                    ON CONFLICT(user_id,version) DO NOTHING""",
+                    (int(user_id), version, time.time(), int(user_id)),
+                )
+                row = self.con.execute(
+                    "SELECT acknowledged_at FROM release_notice_acknowledgements WHERE user_id=? AND version=?",
+                    (int(user_id), version),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("user is unavailable")
+                self.con.commit()
+                return float(row[0])
+            except BaseException:
+                self.con.rollback()
+                raise
+
     def reconcile_attention_acknowledgements(self, user_id, account_id, active_items):
         """Return matching resolved timestamps and discard stale acknowledgements.
 
@@ -2112,6 +2150,7 @@ class DB:
                 self.con.execute("DELETE FROM shop_accounts WHERE user_id = ?", (user_id,))
                 self.con.execute("DELETE FROM tenant_configs WHERE user_id = ?", (user_id,))
                 self.con.execute("DELETE FROM attention_acknowledgements WHERE user_id = ?", (user_id,))
+                self.con.execute("DELETE FROM release_notice_acknowledgements WHERE user_id = ?", (user_id,))
                 cur = self.con.execute("DELETE FROM users WHERE id = ?", (user_id,))
                 # A consumed bootstrap is irreversible.  Failed initializers roll
                 # back their surrounding transaction before this helper is ever

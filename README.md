@@ -25,7 +25,9 @@
 - 支持修改店铺名称、检测连接状态、重新扫码和断开连接。
 - 服务重启或重新授权后可恢复需要运行的店铺；手动停止的店铺保持停止。
 - 概览页展示买家消息、自动回复、发货结果、最近订单和待处理事项；列表只保留最近内容，卡片内滚动查看。
-- 店铺管理页显示 CPU 占用、内存和运行时间，便于了解多个店铺在服务器上的运行情况。
+- 店铺管理页显示 CPU 占用、内存、跨重启保留的累计运行时间和成功重授权次数；旧版没有记录的历史会明确标注，不补造次数。
+
+普通安装保留 HTTP 官方扫码，已配置私有浏览器辅助服务时自动复用。账号需要官方浏览器验证时，可由维护者按[可选浏览器服务说明](docs/OFFICIAL_BROWSER_LOGIN.md)配置，不关闭 Chrome 沙箱或绕过平台验证。
 
 ### 智能客服
 
@@ -93,9 +95,9 @@ AI 客服与规则客服分别控制启停。规则开启时先匹配关键词�
 
 「商品与发货」下的「发货模板」和「卡密库存」用于维护发货内容与库存。
 
-- **发货模板**：创建和编辑模板名称、说明与发货话术，关联卡密池并绑定商品；未绑定的模板可先作为草稿保存。
-- **卡密池**：按用途建立不同卡密池，填写名称和备注，并分别启用或停用。
-- **批量导入**：粘贴卡密文本，每行一条，导入到对应卡密池。
+- **发货模板**：固定文字、卡密与网盘资源分别保存，实际发货正文与备注分开；卡密模板按稳定标识绑定指定池，未绑定商品的模板可先作为草稿保存。
+- **卡密池**：按用途创建独立卡池，分别维护名称、备注和库存，不能把其他池已有的码再次导入。
+- **批量导入**：粘贴卡密文本，每行一条，导入到对应卡密池；运行中补货先明确确认暂停，保存后按原模式恢复。
 - **库存查看**：查看总库存、可用、预占和已消耗数量，按需要补充卡密。
 
 ### 订单管理
@@ -135,13 +137,13 @@ AI 客服与规则客服分别控制启停。规则开启时先匹配关键词�
 
 ## 安装
 
-当前正式版为 **[0.4.7](https://github.com/tswawa/xianyu-saas/releases/tag/v0.4.7)**。选择一种部署方式即可。后续维护以 0.4.6 为起点，旧版请升级后使用。
+当前正式版为 **[0.5.0](https://github.com/tswawa/xianyu-saas/releases/tag/v0.5.0)**。选择一种部署方式即可。后续维护以 0.4.6 为起点，旧版请升级后使用。
 
 | 部署方式 | 下载 |
 | --- | --- |
-| Docker（推荐） | [源码安装包](https://github.com/tswawa/xianyu-saas/releases/download/v0.4.7/xianyu-saas-0.4.7-source.zip) |
-| Ubuntu x86_64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.4.7/xianyu-saas-0.4.7-linux-x86_64) |
-| Ubuntu ARM64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.4.7/xianyu-saas-0.4.7-linux-aarch64) |
+| Docker（推荐） | [源码安装包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.0/xianyu-saas-0.5.0-source.zip) |
+| Ubuntu x86_64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.0/xianyu-saas-0.5.0-linux-x86_64) |
+| Ubuntu ARM64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.0/xianyu-saas-0.5.0-linux-aarch64) |
 
 安装请使用上表文件。其他清单与签名由程序处理；GitHub 自动生成的 “Source code” 归档不是这里的源码安装包。
 
@@ -150,7 +152,7 @@ AI 客服与规则客服分别控制启停。规则开启时先匹配关键词�
 需要 Linux Docker Engine 与 Compose 插件。Windows 用户请先启动 Docker Desktop，再在 WSL2 的 Linux 文件系统中运行以下命令。
 
 ```bash
-VERSION=0.4.7
+VERSION=0.5.0
 curl -fLO "https://github.com/tswawa/xianyu-saas/releases/download/v${VERSION}/xianyu-saas-${VERSION}-source.zip"
 unzip -q "xianyu-saas-${VERSION}-source.zip"
 cd "xianyu-saas-${VERSION}"
@@ -166,7 +168,7 @@ Docker 默认仅映射本机端口。远程访问、域名与 HTTPS 配置见[�
 支持 Ubuntu 22.04、24.04 和 Debian 12，需要 systemd。根据处理器架构选择 `x86_64` 或 `aarch64`。
 
 ```bash
-VERSION=0.4.7
+VERSION=0.5.0
 ARCH=x86_64  # ARM64 改为 aarch64
 curl -fLO "https://github.com/tswawa/xianyu-saas/releases/download/v${VERSION}/xianyu-saas-${VERSION}-linux-${ARCH}"
 chmod +x "xianyu-saas-${VERSION}-linux-${ARCH}"
@@ -293,8 +295,9 @@ docs/       部署、使用与架构文档
 
 ## 交流与建议
 
-对项目有改进建议，请提交issues，互相学习请进
-<img width="526" height="658" alt="image" src="https://github.com/user-attachments/assets/f7b5fb02-04f0-4e55-8af8-997f79c89c35" />
+- GitHub 项目与反馈：[tswawa/xianyu-saas](https://github.com/tswawa/xianyu-saas)
+- QQ 电子商务交流群：**1125134674**，互相交流学习。
+- 微信公众号 ID：**tswawa9595**。
 
 
 

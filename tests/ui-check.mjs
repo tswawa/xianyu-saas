@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -20,7 +21,9 @@ const assetVersion = versionSource.match(/^ASSET_VERSION\s*=\s*["']([^"']+)["']\
 assert.match(assetVersion, /^[0-9]{8}-[0-9]{2}$/);
 const desktopSettingsOpsScope = ["settings", "ops", "dashboard", "goods", "resources", "popover", "home-alerts"].includes(process.env.SAAS_UI_SCOPE);
 const mockOnlyScope = process.env.SAAS_UI_SCOPE === "mock";
-const connectionFlowsScope = process.env.SAAS_UI_SCOPE === "connection-flows";
+const noticePreviewScope = process.env.SAAS_UI_SCOPE === "release-notice-preview";
+const releaseNoticeSource = JSON.parse(fs.readFileSync(path.join(staticRoot, "assets/release-notice.json"), "utf8"));
+const connectionFlowsScope = ["connection-flows", "login-confirmation"].includes(process.env.SAAS_UI_SCOPE);
 const ruleDraftsScope = process.env.SAAS_UI_SCOPE === "rule-drafts";
 const deliveryStartScope = process.env.SAAS_UI_SCOPE === "delivery-start";
 const personaCompactScope = process.env.SAAS_UI_SCOPE === "persona-compact";
@@ -110,6 +113,11 @@ function orderFixturePage(rows, params, accountKey) {
 const fixtures = {
   productionCsp: false,
   releaseCheckStatus: "available",
+  releaseNoticeRequired: false,
+  releaseNoticeAcknowledgements: new Map(),
+  releaseNoticeReads: [],
+  releaseNoticeAckRequests: [],
+  releaseNoticeAckResponses: [],
   orderQueries: [],
   orderQueryDelays: [],
   orderQueryError: false,
@@ -292,7 +300,7 @@ const fixtures = {
     { order_key: "202608150002", status: "manual_review", item_id: "聊天表情包", quantity: 1, paid_amount: "0.01", delivered_at: "", created_at: "08-15 15:14" },
   ],
   templates: [
-    { id: "tpl-1", name: "卡密自动发货模板", description: "感谢购买！系统将自动发送兑换码。", delivery: "account", price: "", item_ids: overflowTemplateItemIds.concat(["999999"]), enabled: true, item_count: overflowTemplateItemIds.length + 1, payload_set: true },
+    { id: "tpl-1", name: "卡密自动发货模板", description: "感谢购买！系统将自动发送兑换码。", delivery: "account", pool_id: "pool-1", payload: "PRIVATE-CARD-INTRO", price: "", item_ids: overflowTemplateItemIds.concat(["999999"]), enabled: true, item_count: overflowTemplateItemIds.length + 1, payload_set: true },
     { id: "tpl-2", name: "网盘资源模板", description: "付款后发送网盘链接与提取码。", delivery: "pan", price: "", item_ids: ["100002", "100003"], resource_match: ["网盘资源模板"], enabled: true, item_count: 2, payload_set: true },
   ],
   templateRequests: [],
@@ -822,9 +830,17 @@ function handleSettingsOpsMock(req, res, apiPath, payload, rawBody = "") {
 }
 
 function createServer() {
-  let loggedIn = false;
+  let loggedIn = noticePreviewScope;
   return http.createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
+    if (noticePreviewScope && url.pathname === "/__preview/status") return json(res, { scope: "local-preview-only", version: releaseNoticeSource.version });
+    if (noticePreviewScope && url.pathname === "/__preview/reset-notice") {
+      fixtures.releaseNoticeAcknowledgements.clear();
+      loggedIn = true;
+      res.writeHead(302, { location: "/xianyu-saas/", "cache-control": "no-store" });
+      res.end();
+      return;
+    }
     if (url.pathname === "/xianyu-saas" || url.pathname === "/xianyu-saas/") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store",
         ...(fixtures.productionCsp ? { "Content-Security-Policy": productionCsp } : {}),
@@ -894,6 +910,28 @@ function createServer() {
         return json(res, { ok: true, other_sessions_revoked: true });
       }
       if (handleSettingsOpsMock(req, res, apiPath, payload, rawBody)) return;
+      if (apiPath === "/api/version/notice" && req.method === "GET") {
+        const version = fixtures.version.version;
+        const key = fixtures.me.username + ":" + version;
+        const at = fixtures.releaseNoticeAcknowledgements.get(key);
+        const notice = { ...structuredClone(releaseNoticeSource), version,
+          highlights: releaseNoticeSource.version === version ? structuredClone(releaseNoticeSource.highlights) : [],
+          notes: releaseNoticeSource.version === version ? "" : fixtures.version.release_notes || "",
+          acknowledged: !fixtures.releaseNoticeRequired || Boolean(at), acknowledged_at: at || null };
+        fixtures.releaseNoticeReads.push({ username: fixtures.me.username, version });
+        return updateMockResponse(res, req.method, apiPath, notice);
+      }
+      if (apiPath === "/api/version/notice/acknowledge" && req.method === "POST") {
+        const username = fixtures.me.username;
+        fixtures.releaseNoticeAckRequests.push({ username, payload: structuredClone(payload) });
+        if (payload.version !== fixtures.version.version) return json(res, { detail: { code: "release_notice_version_changed", message: "版本已变化，请重新查看本次更新内容" } }, 409);
+        if (payload.acknowledged !== true || Object.keys(payload).length !== 2) return json(res, { detail: "确认格式无效" }, 422);
+        const failure = fixtures.releaseNoticeAckResponses.shift();
+        if (failure) return json(res, failure.body, failure.status);
+        const key = username + ":" + payload.version;
+        if (!fixtures.releaseNoticeAcknowledgements.has(key)) fixtures.releaseNoticeAcknowledgements.set(key, Date.now() / 1000);
+        return updateMockResponse(res, req.method, apiPath, { ok: true, version: payload.version, acknowledged: true });
+      }
       if (apiPath === "/api/version" && req.method === "GET") return updateMockResponse(res, req.method, apiPath, fixtures.version);
       if (apiPath.startsWith("/api/admin/") && fixtures.me?.is_admin !== true) {
         return json(res, { detail: { code: "admin_required", message: "需要管理员权限" } }, 403);
@@ -1194,6 +1232,31 @@ function createServer() {
         res.end(svg);
         return;
       }
+      const verificationMatch = apiPath.match(/^\/api\/bot\/login\/([A-Za-z0-9_-]+)\/verification\.png$/);
+      if (verificationMatch && req.method === "GET") {
+        const login = fixtures.qrLogins.get(verificationMatch[1]);
+        if (!login || login.accountKey !== String(req.headers["x-shop-account"] || "default")) {
+          return json(res, { detail: { code: "login_not_found", message: "登录会话不存在" } }, 404);
+        }
+        const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAZoAAAGaAQAAAAAefbjOAAADGklEQVR4nO1cW46bQBDsBiR/guQD+Cj4ZlGOlBuYo3CASObTElZH/ZgBK4qyltH6MVUfu8DQWmhaNdXFsCx0N4bq/hgiBAWQiAASEUAiAkhEAIkIIBHvlAgONH6QucvHuisTTemE41Mu704gaINE9KI423aUgB87US18pNrGkwpFygtIxBQEwMdpJ3Jq9enbsSnzRmKQt7mnu4CgfyfiytSPDdFwWHjjFsheWYmohY/theVEV+WNq2690OX9Hwh6JBFN/G5VI0xqPx1mkoGJuB93OnXUs52wdrKQ8s9PxOB9hWrMsSH+ca69AkJbKFsonnV59wFBj3OErI60F7YfQnRhGjrS3VuvGyn/4ESQd5W9C8g6tRk6cGpnEjlr45lHDacXv6cKQQ9XhIjM2ZSoJayI1hWEloUWiG76AFIe+GSOECMK5QiyitACcTGReENpBBxRTK8xcD27cOjFPMsuK4rf+kNP6aLrePl7qhC0TSLY/clJe85WJ4epIRFrQc3ZtgLZ5C99HQh61qxh0LnC9aRrBtOTvmvTCXREScryHAbEWlnSsnVzMpRlERxRR8NhpBBq03bTqBEFKqIcjqA8Oay7zxiwPtQaDnBEQe812NsMXx+xn1kHuf+lo6oxhyO/yT1VCNpGWYpZk6YnQ1RKdB3uX8GPKM+hkvWDX52zeNzQEcVwRJsNbOeIMC6jCUlsAR1RUEXM7kekXiOZErR63ZUl54vfU4WgbWYN8QefiyG/14hRowxUxKfXHq28hz7NHzHgE0ayJ5baAEcUsj5CsgeVvOu/PW5wRDnrIwLJnEqraBbyiF1wRBEOFcdePYu+F1ebSgfqmf29+LS/WX774vdUIWhDZUmZFOI1h8IFBt50FflNFw3KCWFl76JKdKW2SU5891lgUO9faTTEfIhV2dF/6LegT7+8rwBBmyZi6Ijkp37gZ29BbUlVPzKvls0g5SV90yU6YUg/NjP3o3KC9qH6YRf35/33X16FoGeuqiPzoJYmM62PWDnbBjhUn1ywjP9M9hbPqUKQA4kIIBEBJCKARASQiMD3Kcs/eDClgg00edMAAAAASUVORK5CYII=", "base64");
+        res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" });
+        return res.end(png);
+      }
+      const qrKeepMatch = apiPath.match(/^\/api\/bot\/login\/([A-Za-z0-9_-]+)\/confirm$/);
+      if (qrKeepMatch && req.method === "POST") {
+        const login = fixtures.qrLogins.get(qrKeepMatch[1]);
+        if (!login || login.accountKey !== String(req.headers["x-shop-account"] || "default")) {
+          return json(res, { detail: { code: "login_not_found", message: "登录会话不存在" } }, 404);
+        }
+        assert.equal(typeof payload.keep_login, "boolean");
+        if (login.mode === "keep_login_failed" && payload.keep_login) {
+          fixtures.qrKeepFailures = (fixtures.qrKeepFailures || 0) + 1;
+          return json(res, { detail: { code: "keep_login_failed", message: "长期登录保存未完成" } }, 502);
+        }
+        login.keepLoginChoice = payload.keep_login;
+        fixtures.qrKeepChoices.push(payload.keep_login);
+        return json(res, { login_id: qrKeepMatch[1], status: "confirmed", expires_in: 90 });
+      }
       const qrStatusMatch = apiPath.match(/^\/api\/bot\/login\/([A-Za-z0-9_-]+)\/status$/);
       if (qrStatusMatch && req.method === "GET") {
         const login = fixtures.qrLogins.get(qrStatusMatch[1]);
@@ -1207,7 +1270,21 @@ function createServer() {
           return json(res, { detail: { code: "mtop_context_failed", message: "扫码确认成功，但登录上下文初始化失败，请刷新二维码重试。", retryable: true } }, 502);
         }
         if (login.mode === "expired") return json(res, { login_id: qrStatusMatch[1], status: "expired", expires_in: 0 });
-        if (login.mode === "confirmed") return json(res, { login_id: qrStatusMatch[1], status: "confirmed", expires_in: 90 });
+        if (login.mode === "verification") {
+          if (!login.verificationComplete) return json(res, {
+            login_id: qrStatusMatch[1], status: "verification", expires_in: 600,
+          });
+          if (login.keepLoginChoice === undefined) return json(res, {
+            login_id: qrStatusMatch[1], status: "keep_login", expires_in: 90,
+          });
+        }
+        if (login.mode === "scanned_stuck") {
+          return json(res, { login_id: qrStatusMatch[1], status: "scanned", expires_in: 90 });
+        }
+        if (["keep_login", "direct_capture", "keep_login_failed"].includes(login.mode) && login.keepLoginChoice === undefined) {
+          return json(res, { login_id: qrStatusMatch[1], status: "keep_login", expires_in: 90 });
+        }
+        if (["confirmed", "direct_capture"].includes(login.mode)) return json(res, { login_id: qrStatusMatch[1], status: "confirmed", expires_in: 90 });
         if (login.polls === 1) return json(res, { login_id: qrStatusMatch[1], status: "waiting", expires_in: 148 });
         if (login.polls === 2) return json(res, { login_id: qrStatusMatch[1], status: "scanned", expires_in: 146 });
         return json(res, { login_id: qrStatusMatch[1], status: "confirmed", expires_in: 90 });
@@ -1221,6 +1298,11 @@ function createServer() {
         const queued = fixtures.qrCompleteResponses.shift();
         if (queued) {
           const response = queued.detail ? { detail: structuredClone(queued.detail) } : { login_id: payload.login_id, status: "connected", connected: true, product_count: fixtures.products.length };
+          if (queued.account && !queued.detail) {
+            response.account = structuredClone(queued.account);
+            fixtures.qrLogins.delete(payload.login_id);
+            fixtures.qrConnects += 1;
+          }
           if (queued.delay) { setTimeout(() => json(res, response, queued.status || 200), queued.delay); return; }
           return json(res, response, queued.status || 200);
         }
@@ -1250,6 +1332,7 @@ function createServer() {
             orders: fixtures.orders,
             cards: {
               pool: { ...fixtures.cards.pool, name: "备用店卡密池" },
+              pools: (fixtures.cards.pools || [fixtures.cards.pool]).map(row => ({ ...row })),
               stats: { ...fixtures.cards.stats },
             },
             ai: {
@@ -1263,7 +1346,9 @@ function createServer() {
             },
           };
         }
-        return json(res, { login_id: payload.login_id, status: "connected", connected: true, shop_name: fixtures.bot.shop_name, product_count: fixtures.products.length });
+        return json(res, { login_id: payload.login_id, status: "connected", connected: true,
+          shop_name: fixtures.bot.shop_name, product_count: fixtures.products.length,
+          long_login_present: login.keepLoginChoice });
       }
       const qrCancelMatch = apiPath.match(/^\/api\/bot\/login\/([A-Za-z0-9_-]+)\/cancel$/);
       if (qrCancelMatch && req.method === "POST") {
@@ -1643,7 +1728,19 @@ function createServer() {
         return json(res, response, 200, headers);
       }
       if (apiPath === "/api/bot/templates" && req.method === "GET") {
-        return json(res, { templates: fixtures.templates });
+        const scoped = scopedFixture(req, "templates", fixtures.templates);
+        return json(res, { templates: scoped.value.map(({ payload, material, ...row }) => row) });
+      }
+      if (apiPath === "/api/bot/templates/resources" && req.method === "GET") {
+        const scoped = scopedFixture(req, "templateResources", [{ key: "pan:fixture", delivery: "pan", name: "网盘资源", tags: ["网盘资源模板"], available: true }]);
+        return json(res, { resources: scoped.value });
+      }
+      const templateDetailMatch = apiPath.match(/^\/api\/bot\/templates\/([^/]+)$/);
+      if (templateDetailMatch && req.method === "GET") {
+        const scoped = scopedFixture(req, "templates", fixtures.templates);
+        const row = scoped.value.find((item) => String(item.id) === decodeURIComponent(templateDetailMatch[1]));
+        if (!row) return json(res, { detail: "发货模板不存在" }, 404);
+        return json(res, { template: row }, 200, { "Cache-Control": "no-store" });
       }
       if (apiPath === "/api/bot/templates" && req.method === "PUT") {
         const template = payload.template && typeof payload.template === "object" ? { ...payload.template } : {};
@@ -1655,34 +1752,41 @@ function createServer() {
         if (submittedItemIds.some((itemId) => !validItemIds.has(itemId))) {
           return json(res, { detail: "商品配置只能绑定当前店铺已识别的商品" }, 400);
         }
-        const existingIndex = fixtures.templates.findIndex((item) => String(item.id) === String(template.id || ""));
+        const scopedTemplates = scopedFixture(req, "templates", fixtures.templates).value;
+        const existingIndex = scopedTemplates.findIndex((item) => String(item.id) === String(template.id || ""));
         const nextTemplateId = () => {
-          const max = fixtures.templates.reduce((best, item) => {
+          const max = scopedTemplates.reduce((best, item) => {
             const match = String(item.id || "").match(/^tpl-(\d+)$/);
             return match ? Math.max(best, Number(match[1])) : best;
           }, 0);
           return `tpl-${max + 1}`;
         };
         const saved = existingIndex >= 0
-          ? { ...fixtures.templates[existingIndex], ...template, id: fixtures.templates[existingIndex].id, item_count: Array.isArray(template.item_ids) ? template.item_ids.length : fixtures.templates[existingIndex].item_count }
+          ? { ...scopedTemplates[existingIndex], ...template, id: scopedTemplates[existingIndex].id, item_count: Array.isArray(template.item_ids) ? template.item_ids.length : scopedTemplates[existingIndex].item_count }
           : { id: nextTemplateId(), ...template, enabled: template.enabled !== false, item_count: Array.isArray(template.item_ids) ? template.item_ids.length : 0 };
-        if (existingIndex >= 0) fixtures.templates[existingIndex] = saved;
-        else fixtures.templates = fixtures.templates.concat([saved]);
+        if (saved.payload) saved.payload_set = true;
+        else delete saved.payload_set;
+        if (existingIndex >= 0) scopedTemplates[existingIndex] = saved;
+        else scopedTemplates.push(saved);
         fixtures.templateRequests.push({ method: "PUT", template: saved, accountKey: req.headers["x-shop-account"] || "default" });
-        return json(res, { ok: true, template: saved });
+        const { payload: privatePayload, material: privateMaterial, ...publicTemplate } = saved;
+        return json(res, { ok: true, template: publicTemplate });
       }
       const templateDeleteMatch = apiPath.match(/^\/api\/bot\/templates\/([^/]+)$/);
       if (templateDeleteMatch && req.method === "DELETE") {
         const id = decodeURIComponent(templateDeleteMatch[1]);
-        const before = fixtures.templates.length;
-        fixtures.templates = fixtures.templates.filter((item) => String(item.id) !== id);
+        const scopedTemplates = scopedFixture(req, "templates", fixtures.templates).value;
+        const index = scopedTemplates.findIndex((row) => String(row.id) === id);
+        if (index >= 0) scopedTemplates.splice(index, 1);
         fixtures.templateRequests.push({ method: "DELETE", id, accountKey: req.headers["x-shop-account"] || "default" });
-        return json(res, { ok: true, removed: before !== fixtures.templates.length });
+        return json(res, { ok: true, removed: index >= 0 });
       }
       if (apiPath === "/api/bot/cards" && req.method === "GET") {
         const scoped = scopedFixture(req, "cards", fixtures.cards);
         fixtures.cardGetRequests.push(scoped.accountKey);
         const response = structuredClone(scoped.value);
+        response.pools ||= response.pool ? [response.pool] : [];
+        response.revision ||= "cards-fixture-0";
         const delay = takeLoaderDelay("cards", scoped.accountKey);
         if (delay > 0) {
           setTimeout(() => json(res, response), delay);
@@ -1690,30 +1794,46 @@ function createServer() {
         }
         return json(res, response);
       }
-      if (apiPath === "/api/bot/cards" && req.method === "PUT") {
+      if (apiPath === "/api/bot/cards" && ["PUT", "POST"].includes(req.method)) {
+        const scoped = scopedFixture(req, "cards", fixtures.cards);
+        const cards = scoped.value;
+        cards.pools ||= cards.pool ? [cards.pool] : [];
+        cards.revision ||= "cards-fixture-0";
+        if (payload.expected_revision && payload.expected_revision !== cards.revision) return json(res, { detail: { code: "cards_revision_conflict", message: "卡池已变化，请重新读取" } }, 409);
         const name = String(payload.name || "").trim();
         const note = String(payload.note || "").trim();
         const codes = Array.isArray(payload.codes) ? payload.codes : [];
-        const newCodes = codes.filter((item) => item && String(item.code || "").trim()).length;
-        const pool = {
-          id: fixtures.cards.pool.id,
-          name,
-          note,
-          total: fixtures.cards.pool.total + newCodes,
-          available: fixtures.cards.pool.available + newCodes,
-          used: fixtures.cards.pool.used,
-          enabled: true,
-        };
-        const stats = {
-          pools: 1,
-          total: pool.total,
-          available: pool.available,
-          reserved: fixtures.cards.stats.reserved,
-          used: pool.used,
-        };
-        fixtures.cards = { pool, stats };
-        fixtures.cardRequests.push({ name, note, codes, accountKey: req.headers["x-shop-account"] || "default" });
-        return json(res, { ok: true, pool, stats });
+        let pool;
+        if (req.method === "POST") {
+          fixtures.cardPoolCounter = (fixtures.cardPoolCounter || 0) + 1;
+          pool = { id: `pool-ui-${fixtures.cardPoolCounter}`, name, note, total: 0, available: 0, reserved: 0, used: 0, quarantined: 0, enabled: true };
+        } else {
+          pool = cards.pools.find((row) => row.id === (payload.pool_id || cards.pool?.id));
+          if (!pool) return json(res, { detail: "卡密池不存在" }, 404);
+        }
+        fixtures.cardInventories ||= {};
+        const inventoryKey = scoped.accountKey + ":" + pool.id;
+        const previous = fixtures.cardInventories[inventoryKey] || new Set();
+        const added = codes.filter((item) => item && String(item.code || "").trim() && !previous.has(String(item.code).trim()));
+        const bot = scopedBot(req).value;
+        if (bot.running && added.length && !payload.pause_and_resume) return json(res, { detail: { code: "worker_pause_required", message: "请确认暂停保存后恢复" } }, 409);
+        for (const item of added) previous.add(String(item.code).trim());
+        fixtures.cardInventories[inventoryKey] = previous;
+        let worker;
+        if (bot.running && added.length) {
+          fixtures.cardPauseTransitions ||= [];
+          fixtures.cardPauseTransitions.push({ accountKey: scoped.accountKey, mode: bot.automation_mode });
+          worker = { paused: true, resumed: !fixtures.cardResumeFailure, desired_running: true, code: fixtures.cardResumeFailure ? "worker_resume_failed" : "" };
+          if (fixtures.cardResumeFailure) bot.running = false;
+        }
+        pool.reserved ??= Math.max(0, pool.total - pool.available - pool.used);
+        Object.assign(pool, { name, note, total: pool.total + added.length, available: pool.available + added.length });
+        if (req.method === "POST") cards.pools.push(pool);
+        const stats = { pools: cards.pools.length, total: 0, available: 0, reserved: 0, used: 0, quarantined: 0 };
+        for (const row of cards.pools) for (const key of ["total", "available", "reserved", "used", "quarantined"]) stats[key] += Number(row[key] || 0);
+        fixtures.cardRequests.push({ method: req.method, name, note, codes, pool_id: pool.id, pause_and_resume: Boolean(payload.pause_and_resume), accountKey: scoped.accountKey });
+        Object.assign(cards, { pool, stats, revision: "cards-fixture-" + fixtures.cardRequests.length });
+        return json(res, { ok: true, ...cards, ...(worker ? { worker } : {}) });
       }
       if (apiPath === "/api/bot/cookies" && req.method === "PUT") {
         if (fixtures.cookieFailureCode) {
@@ -2668,7 +2788,7 @@ async function checkConnectionFlows(browser, baseUrl) {
     shopAccounts: [structuredClone(saved.shopAccounts[0]), { ...saved.shopAccounts[0], id: 91, key: "flow-empty", name: "沙盘空商品店" }],
     accountData: {}, apiRequests: [], aiRequests: [], aiPreviewRequests: [], aiPreviewResponses: [], aiPreviewResponseDelays: [], aiPreviewResponseGates: [],
     qrLogins: new Map(), qrStarts: 0, qrConnects: 0, qrCancels: 0, qrStartDelayMs: 0,
-    qrStartResponses: [], qrCompleteResponses: [], qrCompleteRequests: [],
+    qrStartResponses: [], qrCompleteResponses: [], qrCompleteRequests: [], qrKeepChoices: [],
   });
   fixtures.ai.config = { draft: structuredClone(defaultAiStoreConfig), published: null, status: "draft", revision: 0 };
   fixtures.ai.knowledge = {};
@@ -2728,6 +2848,157 @@ async function checkConnectionFlows(browser, baseUrl) {
   };
   try {
     await desktopLogin(page, fixtures.me.username);
+    const captureProof = process.env.SAAS_UI_SCOPE === "login-confirmation";
+    const proofDirectory = path.join(resultRoot, "login-confirmation");
+    const proof = { source_sha256: createHash("sha256").update(fs.readFileSync(path.join(staticRoot, "assets/app.js"))).digest("hex") };
+    if (captureProof) fs.mkdirSync(proofDirectory, { recursive: true });
+    for (const keep of [true, false]) {
+      fixtures.qrNextMode = "keep_login";
+      const completed = fixtures.qrConnects;
+      await openQr();
+      await page.waitForSelector("#keepXianyuLoginChoices:not([hidden])");
+      assert.equal(await page.locator("#keepXianyuLogin").isVisible(), true);
+      assert.equal(await page.locator("#onceXianyuLogin").isVisible(), true);
+      if (captureProof && keep) {
+        await page.screenshot({ path: path.join(proofDirectory, "keep-login-desktop.png") });
+        const viewport = page.viewportSize();
+        await page.setViewportSize({ width: 390, height: 844 });
+        assert.equal(await page.locator("#keepXianyuLogin").isVisible(), true);
+        assert.equal(await page.locator("#onceXianyuLogin").isVisible(), true);
+        await page.screenshot({ path: path.join(proofDirectory, "keep-login-mobile.png") });
+        await page.setViewportSize(viewport);
+        proof.keep_login = { both_buttons_visible: true, desktop: true, mobile: true };
+      }
+      const requestsBeforeChoice = apiCount("/status");
+      await page.waitForTimeout(1200);
+      assert.equal(apiCount("/status"), requestsBeforeChoice, "awaiting user consent must not poll the platform");
+      assert.equal(fixtures.qrConnects, completed, "a login choice must not be accepted automatically");
+      const confirmation = responseFor("/confirm");
+      await doubleClick(keep ? "#keepXianyuLogin" : "#onceXianyuLogin");
+      assert.equal((await confirmation).status(), 200);
+      await page.waitForSelector("#xianyuLoginDialog", { state: "hidden" });
+      assert.equal(fixtures.qrConnects, completed + 1);
+      assert.equal(fixtures.qrKeepChoices.at(-1), keep);
+    }
+    assert.deepEqual(fixtures.qrKeepChoices, [true, false], "duplicate clicks must not duplicate confirmation");
+    fixtures.qrNextMode = "verification";
+    await page.locator("#toastRegion .toast").last().waitFor({ state: "detached", timeout: 6000 });
+    await openQr();
+    await page.waitForFunction(() => {
+      const image = document.querySelector("#xianyuQrImage");
+      return document.querySelector("#xianyuLoginStatus")?.textContent === "闲鱼安全验证"
+        && image && !image.hidden && image.complete && image.naturalWidth > 100;
+    });
+    assert.equal(await page.locator("#keepXianyuLoginChoices").isHidden(), true);
+    if (captureProof) {
+      await page.screenshot({ path: path.join(proofDirectory, "verification-qr-desktop.png") });
+      const viewport = page.viewportSize();
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.screenshot({ path: path.join(proofDirectory, "verification-qr-mobile.png") });
+      await page.setViewportSize(viewport);
+      proof.verification = { actual_png_rendered: true, desktop: true, mobile: true };
+    }
+    const verifying = [...fixtures.qrLogins.values()].find(login => login.mode === "verification");
+    verifying.verificationComplete = true;
+    await page.waitForSelector("#keepXianyuLoginChoices:not([hidden])");
+    await page.click("#keepXianyuLogin");
+    await page.waitForSelector("#xianyuLoginDialog", { state: "hidden" });
+    assert.deepEqual(fixtures.qrKeepChoices, [true, false, true]);
+    fixtures.qrNextMode = "direct_capture";
+    const choicesBeforeDirectLogin = fixtures.qrKeepChoices.length;
+    const directCompletes = fixtures.qrConnects;
+    await openQr();
+    await page.waitForSelector("#keepXianyuLoginChoices:not([hidden])");
+    assert.equal(fixtures.qrConnects, directCompletes);
+    assert.equal(fixtures.qrKeepChoices.length, choicesBeforeDirectLogin);
+    if (captureProof) {
+      await page.screenshot({ path: path.join(proofDirectory, "plain-login-save-choice-desktop.png") });
+    }
+    await page.click("#keepXianyuLogin");
+    await page.waitForSelector("#xianyuLoginDialog", { state: "hidden" });
+    assert.equal(fixtures.qrConnects, directCompletes + 1);
+    assert.equal(fixtures.qrKeepChoices.at(-1), true);
+    if (captureProof) {
+      proof.direct_login = { save_choice_shown: true, consent_required: true, long_login_saved: true };
+    }
+    fixtures.qrNextMode = "keep_login_failed";
+    await openQr();
+    await page.waitForSelector("#keepXianyuLoginChoices:not([hidden])");
+    const failedKeep = responseFor("/confirm");
+    await page.click("#keepXianyuLogin");
+    assert.equal((await failedKeep).status(), 502);
+    await page.waitForFunction(() => document.querySelector("#keepXianyuLogin")?.disabled === true);
+    assert.equal(await page.locator("#onceXianyuLogin").isEnabled(), true);
+    const attempts = fixtures.qrKeepFailures;
+    await doubleClick("#keepXianyuLogin");
+    assert.equal(fixtures.qrKeepFailures, attempts);
+    await page.click("#onceXianyuLogin");
+    await page.waitForSelector("#xianyuLoginDialog", { state: "hidden" });
+    if (captureProof) proof.failed_save = { short_login_preserved: true, repeated_setting_write: false };
+    for (const existing of [true, false]) {
+      const destination = existing ? fixtures.shopAccounts.find(account => account.key === "flow-empty") : {
+        ...fixtures.shopAccounts[0], id: 92, key: "identity-new-shop", name: "新接入店铺", product_count: 0,
+      };
+      const sourceKey = await page.locator('#accountTabs [aria-selected="true"]').getAttribute("data-account-switch");
+      const originalSource = structuredClone(fixtures.accountData[sourceKey] || null);
+      fixtures.qrNextMode = "confirmed";
+      fixtures.qrCompleteResponses.push({ status: 409, detail: {
+        code: "shop_identity_mismatch", message: "扫码账号与当前店铺不同，原资料未改动。",
+        login_expires_in: 90, can_retry_login: false, can_choose_shop: true, auto_retry: false,
+        target_account_key: existing ? destination.key : null,
+      } });
+      const mismatch = responseFor("/api/bot/login/complete");
+      await openQr();
+      assert.equal((await mismatch).status(), 409);
+      await page.waitForSelector("#xianyuIdentityChoices:not([hidden])");
+      const selector = existing ? "#connectExistingXianyuShop" : "#connectNewXianyuShop";
+      assert.equal(await page.locator(selector).isVisible(), true);
+      assert.equal(await page.locator(existing ? "#connectNewXianyuShop" : "#connectExistingXianyuShop").isHidden(), true);
+      const starts = fixtures.qrStarts;
+      const completes = fixtures.qrCompleteRequests.length;
+      const originalLogin = fixtures.qrCompleteRequests.at(-1).payload.login_id;
+      const polls = apiCount("/status");
+      await page.waitForTimeout(1200);
+      assert.equal(apiCount("/status"), polls);
+      if (captureProof) await page.screenshot({ path: path.join(proofDirectory, existing ? "identity-existing-desktop.png" : "identity-new-desktop.png") });
+      if (!existing) {
+        fixtures.shopAccounts.push(destination);
+        fixtures.accountData[destination.key] = structuredClone(fixtures.accountData["flow-empty"]);
+      }
+      fixtures.qrCompleteResponses.push({ status: 200, account: destination });
+      await doubleClick(selector);
+      await page.waitForSelector("#xianyuLoginDialog", { state: "hidden" });
+      assert.equal(fixtures.qrStarts, starts, "identity choice must not require another QR");
+      assert.equal(fixtures.qrCompleteRequests.length, completes + 1);
+      const savedChoice = fixtures.qrCompleteRequests.at(-1).payload;
+      assert.equal(savedChoice.login_id, originalLogin);
+      assert.equal(existing ? savedChoice.target_account_key === destination.key : savedChoice.create_shop === true, true);
+      assert.equal(await page.locator('#accountTabs [aria-selected="true"]').getAttribute("data-account-switch"), destination.key);
+      assert.deepEqual(fixtures.accountData[sourceKey] || null, originalSource, "source shop data must remain unchanged after choosing another account");
+    }
+    if (captureProof) proof.identity_choices = { existing: true, new: true, repeated_scan: false, duplicate_submit: false, account_context_switched: true };
+    fixtures.qrNextMode = "scanned_stuck";
+    await openQr();
+    await page.waitForFunction(() => document.querySelector("#xianyuLoginStatus")?.textContent === "已扫码");
+    const waitingStatusRequests = apiCount("/status");
+    await page.waitForTimeout(16500);
+    const continuedChecks = apiCount("/status") - waitingStatusRequests;
+    assert.ok(continuedChecks >= 2 && continuedChecks <= 4, "waiting must continue at five-second intervals");
+    assert.equal(await page.locator("#xianyuLoginStatus").textContent(), "已扫码");
+    assert.equal((await page.locator("#xianyuLoginMessage").textContent()).includes("暂停"), false);
+    assert.equal(await page.locator("#refreshXianyuLogin").isHidden(), true);
+    if (captureProof) {
+      await page.screenshot({ path: path.join(proofDirectory, "continuous-waiting-desktop.png") });
+      proof.waiting = { paused: false, elapsed_seconds: 16.5, additional_checks: continuedChecks };
+      fs.writeFileSync(path.join(proofDirectory, "results.json"), JSON.stringify(proof, null, 2));
+    }
+    await closeQr();
+    if (captureProof) {
+      assert.deepEqual(evidence.pageErrors, []);
+      assert.deepEqual(evidence.externalRequests, []);
+      console.log(JSON.stringify({ ok: true, scope: "login-confirmation", proofDirectory, ...proof }));
+      return;
+    }
     // Visibility alone cannot detect a QR image rejected by the production CSP.
     fixtures.qrNextMode = "expired";
     assert.equal((await openQr()).status(), 200);
@@ -2980,13 +3251,14 @@ async function checkConnectionFlows(browser, baseUrl) {
     assert.equal(Object.hasOwn(sent.payload, "knowledge"), false, "no product must not inherit old product knowledge");
     assert.deepEqual(sent.payload.history, [], "a new shop cannot inherit sandbox conversation history");
 
-    const writes = fixtures.apiRequests.filter((request) => request.method !== "GET" && !["/api/auth/login", "/api/auth/logout", "/api/bot/login/start", "/api/bot/login/complete", "/api/bot/ai/preview"].includes(request.path) && !/^\/api\/bot\/login\/[^/]+\/cancel$/.test(request.path));
+    const writes = fixtures.apiRequests.filter((request) => request.method !== "GET" && !["/api/auth/login", "/api/auth/logout", "/api/bot/login/start", "/api/bot/login/complete", "/api/bot/ai/preview"].includes(request.path) && !/^\/api\/bot\/login\/[^/]+\/(?:cancel|confirm)$/.test(request.path));
     assert.deepEqual(writes, [], "sandbox must perform zero config/knowledge PUT, publish, real-send or worker-start operations");
     assert.deepEqual(await page.evaluate(() => window.__flowDangerousClicks), [], "publish, save, real-send and worker buttons must never be operated");
     assert.deepEqual(evidence.pageErrors, []);
     assert.deepEqual(evidence.externalRequests, []);
-    assert.equal(evidence.failedResponses.every((failure) => (failure.status === 429 && ["/api/bot/login/start", "/api/bot/login/complete"].includes(failure.path)) || (failure.status === 503 && failure.path === "/api/bot/ai/preview")), true, JSON.stringify(evidence.failedResponses));
-    console.log(JSON.stringify({ ok: true, scope: "connection-flows", screenshots: 0, cases: ["start-cooldown-no-qr", "manual-countdown-retry", "confirmed-login-reuse", "strict-bool-and-session-expiry", "expires-after-countdown", "duplicate-clicks", "close-shop-logout-clear-timers", "late-start-complete", "unsaved-store-product-drafts", "single-result-no-history", "failure-preserves-input", "empty-content", "no-product", "late-preview-close-shop-product", "stale-finally-keeps-new-request-busy"], qrStarts: fixtures.qrStarts, completes: fixtures.qrCompleteRequests.length, previews: fixtures.aiPreviewRequests.length, publishOrSend: 0 }));
+    assert.equal(evidence.failedResponses.filter(failure => failure.status === 409 && failure.path === "/api/bot/login/complete").length, 2, "only the two explicit identity-choice cases may return 409");
+    assert.equal(evidence.failedResponses.every((failure) => (failure.status === 429 && ["/api/bot/login/start", "/api/bot/login/complete"].includes(failure.path)) || (failure.status === 409 && failure.path === "/api/bot/login/complete") || (failure.status === 503 && failure.path === "/api/bot/ai/preview") || (failure.status === 502 && /^\/api\/bot\/login\/[^/]+\/confirm$/.test(failure.path))), true, JSON.stringify(evidence.failedResponses));
+    console.log(JSON.stringify({ ok: true, scope: "connection-flows", screenshots: 0, cases: ["explicit-keep-login-choice", "no-poll-during-consent", "scanned-keeps-waiting-at-low-frequency", "start-cooldown-no-qr", "manual-countdown-retry", "confirmed-login-reuse", "strict-bool-and-session-expiry", "expires-after-countdown", "duplicate-clicks", "close-shop-logout-clear-timers", "late-start-complete", "unsaved-store-product-drafts", "single-result-no-history", "failure-preserves-input", "empty-content", "no-product", "late-preview-close-shop-product", "stale-finally-keeps-new-request-busy"], qrStarts: fixtures.qrStarts, completes: fixtures.qrCompleteRequests.length, previews: fixtures.aiPreviewRequests.length, publishOrSend: 0 }));
     await desktopApiClick(page, "#logoutButton", "/api/auth/logout");
   } catch (error) {
     console.error(JSON.stringify({ scope: "connection-flows", error: error.message, previews: fixtures.aiPreviewRequests.map((request) => ({ account: request.accountKey, item: request.payload.item_id, question: request.payload.buyer_message })), state: await page.evaluate(() => ({ view: document.querySelector('[data-panel]:not([hidden])')?.dataset.panel, busy: document.querySelector('#aiRunPreview')?.disabled, question: document.querySelector('#aiPreviewInput')?.value, knowledge: document.querySelector('#aiKnowledgeContent')?.value, output: document.querySelector('#aiPreviewOutput')?.textContent })).catch(() => null) }));
@@ -5587,9 +5859,456 @@ async function checkImageUpload(browser, baseUrl) {
   }
 }
 
+async function checkCardsFulfillment(browser, baseUrl) {
+  const saved = { ...fixtures };
+  const poolA = { id: "pool-a", name: "卡池 A", note: "", total: 2, available: 2, reserved: 0, used: 0, quarantined: 0, enabled: true };
+  const otherPool = { ...poolA, id: "other-pool", name: "另一店独立卡池", total: 9, available: 9 };
+  Object.assign(fixtures, {
+    me: structuredClone(saved.me), bot: { ...structuredClone(saved.bot), running: true, automation_mode: "rules_ai" },
+    products: productFixtures.slice(0, 3), cards: { pool: poolA, pools: [poolA], stats: { pools: 1, total: 2, available: 2, reserved: 0, used: 0, quarantined: 0 }, revision: "cards-fixture-0" },
+    templates: [{ id: "original-material", name: "现存文字资料", delivery: "material", payload: "OFFLINE-ORIGINAL-MATERIAL", payload_set: true, description: "原备注", item_ids: ["100003"], enabled: false }],
+    shopAccounts: [structuredClone(saved.shopAccounts[0]), { ...saved.shopAccounts[0], id: 94, key: "cards-other", name: "另一测试店" }],
+    accountData: { "cards-other": { templates: [], products: productFixtures.slice(0, 2), bot: { ...structuredClone(saved.bot), running: false },
+      cards: { pool: otherPool, pools: [otherPool], stats: { pools: 1, total: 9, available: 9, reserved: 0, used: 0 }, revision: "other-cards" } } },
+    cardRequests: [], templateRequests: [], cardGetRequests: [], productGetRequests: [], cardInventories: {}, cardPoolCounter: 0,
+    cardPauseTransitions: [], cardResumeFailure: false,
+    loaderResponseDelayMs: { products: {}, automation: {}, orders: {}, cards: {}, ai: {} },
+  });
+  const { page, evidence } = await desktopContractPage(browser, baseUrl);
+  const directory = path.join(resultRoot, "cards-fulfillment");
+  fs.mkdirSync(directory, { recursive: true });
+  const save = async (selector, endpoint, status = 200) => desktopApiClick(page, selector, endpoint, "PUT", status);
+  try {
+    await desktopLogin(page, fixtures.me.username);
+    await openView(page, "shops");
+    await page.waitForSelector('#accountTabs [data-account-switch="cards-other"]');
+    await openView(page, "templates");
+    await page.locator('[data-template-edit="original-material"]').click();
+    await page.waitForSelector("#templateEditorDialog[open]");
+    assert.equal(await page.inputValue("#templateDeliveryInput"), "OFFLINE-ORIGINAL-MATERIAL");
+    assert.equal(await page.locator("#templateEnabledInput").isChecked(), false);
+    await page.fill("#templateDescriptionInput", "修改备注不更换正文");
+    await save("#templateEditorCommit", "/api/bot/templates");
+    await page.waitForSelector("#templateEditorDialog", { state: "hidden" });
+    assert.equal(fixtures.templates.find(row => row.id === "original-material").payload, "OFFLINE-ORIGINAL-MATERIAL");
+    assert.equal(fixtures.templates.find(row => row.id === "original-material").enabled, false);
+
+    await page.click("#createTemplateButton");
+    await page.waitForSelector("#templateEditorDialog[open]");
+    assert.equal(await page.inputValue("#templateDeliveryTypeInput"), "material");
+    assert.equal(await page.locator("#templateCardPoolField").isHidden(), true);
+    await page.fill("#templateNameInput", "固定文字模板");
+    await page.fill("#templateDeliveryInput", "OFFLINE-FIXED-DELIVERY-TEXT");
+    await page.fill("#templateDescriptionInput", "NOTE-NOT-SHIPPED");
+    await page.check('[data-template-product="100001"]');
+    await page.screenshot({ path: path.join(directory, "material-editor-desktop.png") });
+    await save("#templateEditorCommit", "/api/bot/templates");
+    await page.waitForSelector("#templateEditorDialog", { state: "hidden" });
+    assert.equal(fixtures.templateRequests.at(-1).template.delivery, "material");
+    assert.equal(fixtures.templateRequests.at(-1).template.payload, "OFFLINE-FIXED-DELIVERY-TEXT");
+    assert.equal((await page.locator("#templateGrid").innerText()).includes("OFFLINE-FIXED-DELIVERY-TEXT"), false);
+
+    await openView(page, "cards");
+    await page.fill("#cardsCreateName", "卡池 B");
+    await desktopApiClick(page, "#cardsCreateSubmit", "/api/bot/cards", "POST");
+    await page.waitForFunction(() => document.querySelectorAll("#cardsList .cards-row").length === 2);
+    const poolB = fixtures.cardRequests.at(-1).pool_id;
+    assert.notEqual(poolB, poolA.id);
+    assert.equal(fixtures.cards.pools.find(row => row.id === poolA.id).available, 2);
+    assert.equal(fixtures.cardPauseTransitions.length, 0, "creating an empty pool must not stop the running worker");
+    await page.locator(`[data-cards-import="${poolB}"]`).click();
+    await page.fill("#cardsCodesInput", "OFFLINE-B1\nOFFLINE-B2\nOFFLINE-B1");
+    evidence.allowedFailures.push({ path: "/api/bot/cards", status: 409 });
+    await save("#cardsEditorCommit", "/api/bot/cards", 409);
+    assert.equal(await page.locator("#cardsEditorDialog").isVisible(), true);
+    assert.equal(fixtures.cardPauseTransitions.length, 0);
+    await page.check("#cardsPauseResume");
+    await save("#cardsEditorCommit", "/api/bot/cards");
+    await page.waitForSelector("#cardsEditorDialog", { state: "hidden" });
+    assert.equal(fixtures.cardRequests.at(-1).pool_id, poolB);
+    assert.equal(fixtures.cardRequests.at(-1).codes.length, 2);
+    assert.equal(fixtures.cardRequests.at(-1).pause_and_resume, true);
+    assert.deepEqual(fixtures.cardPauseTransitions, [{ accountKey: "default", mode: "rules_ai" }]);
+    assert.equal(fixtures.cards.pools.find(row => row.id === poolB).available, 2);
+    assert.equal(fixtures.cards.pools.find(row => row.id === poolA.id).available, 2);
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 1366, height: 768 }, { width: 1024, height: 768 }]) {
+      await page.setViewportSize(viewport);
+      await assertNoOverflow(page, `cards desktop ${viewport.width}`);
+      await page.screenshot({ path: path.join(directory, `cards-${viewport.width}.png`) });
+    }
+
+    await openView(page, "templates");
+    await page.click("#createTemplateButton");
+    await page.waitForSelector("#templateEditorDialog[open]");
+    await page.selectOption("#templateDeliveryTypeInput", "redeem");
+    await page.fill("#templateNameInput", "卡池 B 发货模板");
+    await page.fill("#templateDeliveryInput", "OFFLINE-CARD-INTRO");
+    const before = fixtures.templateRequests.length;
+    await page.click("#templateEditorCommit");
+    await page.waitForFunction(() => document.querySelector("#templateEditorMessage")?.textContent.includes("卡密池"));
+    assert.equal(fixtures.templateRequests.length, before, "missing pool selection must not send a save request");
+    await page.selectOption("#templateCardPoolSelect", poolB);
+    await page.check('[data-template-product="100002"]');
+    await assertNoOverflow(page, "card template laptop dialog");
+    await page.screenshot({ path: path.join(directory, "card-template-laptop.png") });
+    await save("#templateEditorCommit", "/api/bot/templates");
+    await page.waitForSelector("#templateEditorDialog", { state: "hidden" });
+    const cardTemplate = fixtures.templateRequests.at(-1).template;
+    assert.equal(cardTemplate.pool_id, poolB);
+    assert.equal(cardTemplate.payload, "OFFLINE-CARD-INTRO");
+    await page.locator(`[data-template-edit="${cardTemplate.id}"]`).click();
+    await page.waitForSelector("#templateEditorDialog[open]");
+    assert.equal(await page.inputValue("#templateCardPoolSelect"), poolB, "editing must restore the actual bound pool rather than the first pool");
+    assert.equal(await page.inputValue("#templateDeliveryInput"), "OFFLINE-CARD-INTRO");
+    await page.locator('#templateEditorDialog [data-close-dialog]').first().click();
+
+    await page.click("#createTemplateButton");
+    await page.waitForSelector("#templateEditorDialog[open]");
+    await page.selectOption("#templateDeliveryTypeInput", "pan");
+    assert.equal(await page.locator("#templatePayloadField").isHidden(), true);
+    await page.fill("#templateNameInput", "现有网盘资源模板");
+    await page.selectOption("#templatePanResourceSelect", "pan:fixture");
+    await save("#templateEditorCommit", "/api/bot/templates");
+    await page.waitForSelector("#templateEditorDialog", { state: "hidden" });
+    assert.deepEqual(fixtures.templateRequests.at(-1).template.resource_match, ["网盘资源模板"]);
+    assert.equal(Object.hasOwn(fixtures.templateRequests.at(-1).template, "pool_id"), false);
+
+    await openView(page, "cards");
+    fixtures.cardResumeFailure = true;
+    await page.locator(`[data-cards-import="${poolB}"]`).click();
+    await page.fill("#cardsCodesInput", "OFFLINE-B3");
+    await page.check("#cardsPauseResume");
+    await save("#cardsEditorCommit", "/api/bot/cards");
+    await page.waitForSelector("#cardsEditorDialog", { state: "hidden" });
+    await page.waitForFunction(() => document.querySelector("#toastRegion")?.textContent.includes("未恢复"));
+    assert.equal(fixtures.cards.pools.find(row => row.id === poolB).available, 3);
+    fixtures.cardResumeFailure = false;
+
+    await openView(page, "templates");
+    fixtures.loaderResponseDelayMs.cards.default = 450;
+    const lateCards = page.waitForRequest(request => new URL(request.url()).pathname.endsWith("/api/bot/cards") && request.headers()["x-shop-account"] === "default");
+    await page.locator(`[data-template-edit="${cardTemplate.id}"]`).click();
+    await lateCards;
+    await page.locator('#accountTabs [data-account-switch="cards-other"]').click();
+    await page.waitForSelector('#accountTabs [data-account-switch="cards-other"].is-active');
+    await page.waitForTimeout(650);
+    assert.equal(await page.locator("#templateEditorDialog").isVisible(), false, "late private template reads must not reopen another shop's editor");
+    assert.equal((await page.locator("#templateGrid").innerText()).includes("卡池 B"), false);
+    await openView(page, "cards");
+    await page.waitForFunction(() => document.querySelector("#cardsList")?.textContent.includes("另一店独立卡池"));
+    assert.equal((await page.locator("#cardsList").innerText()).includes("卡池 B"), false);
+    assertDesktopEvidence(evidence);
+    const proof = { ok: true, scope: "cards-fulfillment", desktop_widths: [1440, 1366, 1024],
+      cases: ["existing-material-preserved", "material-vs-note", "distinct-pool-create", "pool-specific-import", "explicit-pause-resume", "missing-pool-blocked", "selected-pool-roundtrip", "existing-pan-resource", "resume-failure-shows-saved-state", "cross-shop-late-response"],
+      files: Object.fromEntries(["frontend/assets/app.js", "frontend/assets/app.css", "frontend/index.html"].map(name => [name, createHash("sha256").update(fs.readFileSync(path.join(repoRoot, name))).digest("hex")])) };
+    fs.writeFileSync(path.join(directory, "results.json"), JSON.stringify(proof, null, 2));
+    console.log(JSON.stringify(proof));
+  } catch (error) {
+    await reportDesktopFailure(page, "cards-fulfillment", error, evidence);
+    throw error;
+  } finally {
+    await page.close();
+    Object.assign(fixtures, saved);
+  }
+}
+
+async function checkDesktop100(browser, baseUrl) {
+  const { page, evidence } = await desktopContractPage(browser, baseUrl);
+  const directory = path.join(resultRoot, "desktop-100");
+  fs.mkdirSync(directory, { recursive: true });
+  const results = [];
+  const widths = [1920, 1440, 1366, 1280, 1024];
+  const views = ["home", "shops", "goods", "templates", "cards", "chat", "orders", "auto-reply", "ai-config", "settings"];
+  const publicCode = fs.readFileSync(path.join(repoRoot, "frontend/assets/app.css"), "utf8");
+  assert.equal(/(?:^|[;{}])\s*zoom\s*:/m.test(publicCode), false, "no whole-page CSS zoom must be introduced");
+  try {
+    await desktopLogin(page, fixtures.me.username);
+    await openView(page, "shops");
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: width === 1920 ? 1080 : width === 1440 ? 900 : 768 });
+      for (const view of views) {
+        await openView(page, view);
+        await page.waitForTimeout(140);
+        await assertNoOverflow(page, `${view} 100% ${width}`);
+        const metrics = await page.evaluate(() => {
+          const root = document.documentElement;
+          const body = document.body;
+          const workspace = document.querySelector("#workspace");
+          const selected = document.querySelector('[data-panel]:not([hidden])');
+          const scale = node => ({ zoom: getComputedStyle(node).zoom, transform: getComputedStyle(node).transform });
+          const activeButtons = [...selected.querySelectorAll('button')].filter(node => {
+            const rect = node.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.top < innerHeight && getComputedStyle(node).visibility !== "hidden";
+          });
+          return { viewport: innerWidth, dpr: devicePixelRatio, visual_scale: visualViewport.scale, root: scale(root), body: scale(body), workspace: scale(workspace),
+            body_font_px: parseFloat(getComputedStyle(body).fontSize),
+            overflowing_buttons: activeButtons.filter(node => node.scrollWidth > node.clientWidth + 2).map(node => node.id || node.getAttribute("aria-label") || node.textContent.trim().slice(0, 40)),
+            page_overflow: root.scrollWidth > innerWidth + 1 };
+        });
+        assert.equal(metrics.dpr, 1, "100% screenshot must use unscaled CSS pixels");
+        assert.equal(metrics.visual_scale, 1);
+        for (const node of [metrics.root, metrics.body, metrics.workspace]) {
+          assert.ok(["1", "normal"].includes(node.zoom));
+          assert.equal(node.transform, "none", "root surfaces cannot use a fitting transform");
+        }
+        assert.equal(metrics.page_overflow, false);
+        assert.deepEqual(metrics.overflowing_buttons, [], `button text fits: ${view} ${width}`);
+        results.push({ view, width, ...metrics });
+        if ([1440, 1366].includes(width) && ["home", "shops", "cards"].includes(view)) {
+          await page.screenshot({ path: path.join(directory, `${view}-${width}.png`) });
+        }
+      }
+      await openView(page, "templates");
+      await page.click("#createTemplateButton");
+      await page.waitForSelector("#templateEditorDialog[open]");
+      const bounds = await page.locator("#templateEditorDialog").evaluate(dialog => {
+        const rect = dialog.getBoundingClientRect();
+        const button = dialog.querySelector('button[type="submit"]').getBoundingClientRect();
+        return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: innerWidth, height: innerHeight, button_visible: button.top >= 0 && button.bottom <= innerHeight };
+      });
+      assert.ok(bounds.left >= 0 && bounds.right <= bounds.width && bounds.top >= 0 && bounds.bottom <= bounds.height);
+      assert.equal(bounds.button_visible, true, "save action must remain on screen at 100%");
+      await page.screenshot({ path: path.join(directory, `template-dialog-${width}.png`) });
+      await page.locator('#templateEditorDialog [data-close-dialog]').first().click();
+    }
+    assert.equal(new Set(results.map(result => result.body_font_px)).size, 1, "responsive layout cannot shrink the entire app's font to fit");
+    assertDesktopEvidence(evidence);
+    const proof = { ok: true, scope: "desktop-100", view_cases: results.length, desktop_widths: widths, results,
+      files: Object.fromEntries(["frontend/assets/app.js", "frontend/assets/app.css", "frontend/index.html"].map(name => [name, createHash("sha256").update(fs.readFileSync(path.join(repoRoot, name))).digest("hex")])) };
+    fs.writeFileSync(path.join(directory, "results.json"), JSON.stringify(proof, null, 2));
+    console.log(JSON.stringify({ ok: true, scope: proof.scope, view_cases: proof.view_cases, desktop_widths: widths, css_zoom: false, root_scaling: false, overflow: false, font_shrinking: false }));
+  } catch (error) {
+    await reportDesktopFailure(page, "desktop-100", error, evidence);
+    throw error;
+  } finally { await page.close(); }
+}
+
+async function checkShopLifecycle(browser, baseUrl) {
+  const saved = { ...fixtures };
+  const now = Date.now() / 1000;
+  const rows = [
+    resourceRow({ id: 1, key: "default", name: "累计运行保留店" }, { cumulative_uptime_seconds: 90061, uptime_seconds: 123, reauthorization_count: 2, authorization_history_complete: false, authorized_at: now - 86400, authorization_age_seconds: 86400 }),
+    resourceRow({ id: 2, key: "lifecycle-new", name: "首次授权店" }, { cumulative_uptime_seconds: 3600, uptime_seconds: 3600, reauthorization_count: 0, authorization_history_complete: true, authorized_at: now - 3700, authorization_age_seconds: 3700 }),
+    resourceRow({ id: 3, key: "lifecycle-paused", name: "已暂停保留累计店" }, { worker_state: "stopped", metrics_state: "stopped", cumulative_uptime_seconds: 7200, uptime_seconds: 0, reauthorization_count: 3, authorization_history_complete: true, authorized_at: now - 500, authorization_age_seconds: 500 }),
+    resourceRow({ id: 4, key: "lifecycle-unknown", name: "历史未知店" }, { cumulative_uptime_seconds: null, uptime_seconds: null, reauthorization_count: null, authorization_history_complete: false, authorized_at: null, authorization_age_seconds: null }),
+  ];
+  const username = fixtures.me.username;
+  fixtures.resourceRowsByUser = { [username]: rows };
+  fixtures.version = { ...fixtures.version, version: "0.5.0" };
+  const directory = path.join(resultRoot, "shop-lifecycle");
+  fs.mkdirSync(directory, { recursive: true });
+  const { page, evidence } = await desktopContractPage(browser, baseUrl);
+  try {
+    await desktopLogin(page, username);
+    await page.waitForFunction(() => document.querySelector("#versionBadgeButton")?.textContent.includes("0.5.0"));
+    await openView(page, "shops");
+    await page.waitForSelector("#shopResourcesBody .resource-total-uptime");
+    assert.equal(await page.locator("#shopResourcesBody tr").count(), 4);
+    const first = page.locator("#shopResourcesBody tr").nth(0);
+    assert.equal(await first.locator(".resource-total-uptime").textContent(), "1天1小时");
+    assert.equal(await first.locator(".resource-authorization-count").textContent(), "本版重授权 2 次");
+    assert.match(await first.locator(".resource-total-uptime").getAttribute("title"), /当前进程：2分3秒/);
+    assert.match(await first.locator(".resource-authorization-count").getAttribute("title"), /旧版历史次数未统计/);
+    assert.match(await first.locator(".resource-authorization-count").getAttribute("title"), /已授权 1天/);
+    const fresh = page.locator("#shopResourcesBody tr").nth(1);
+    assert.equal(await fresh.locator(".resource-authorization-count").textContent(), "首次授权");
+    const paused = page.locator("#shopResourcesBody tr").nth(2);
+    assert.equal(await paused.locator(".resource-total-uptime").textContent(), "2小时");
+    assert.equal(await paused.locator(".resource-authorization-count").textContent(), "第 3 次重授权");
+    assert.equal(await page.locator("#shopResourcesBody tr").nth(3).locator(".resource-uptime-cell").textContent(), "--");
+    rows[0].uptime_seconds = 3;
+    rows[0].cumulative_uptime_seconds = 90064;
+    rows[0].reauthorization_count = 3;
+    rows[0].authorized_at = now;
+    rows[0].authorization_age_seconds = 3;
+    await desktopApiClick(page, "#refreshShopResources", "/api/bot/resources", "GET");
+    await page.waitForFunction(() => document.querySelector("#shopResourcesBody .resource-authorization-count")?.textContent === "本版重授权 3 次");
+    assert.equal(await first.locator(".resource-total-uptime").textContent(), "1天1小时", "new authorization must not reset the accumulated display");
+    assert.match(await first.locator(".resource-total-uptime").getAttribute("title"), /当前进程：3秒/);
+    assert.match(await first.locator(".resource-authorization-count").getAttribute("title"), /已授权 3秒/);
+    for (const width of [1920, 1440, 1366, 1280, 1024]) {
+      await page.setViewportSize({ width, height: width === 1440 ? 900 : 768 });
+      await assertNoOverflow(page, `lifecycle 100% ${width}`);
+      await page.locator("#shopResourcesBody").scrollIntoViewIfNeeded();
+      const fits = await page.locator(".resource-uptime-cell").evaluateAll(cells => cells.every(cell => [...cell.children].every(node => node.scrollWidth <= node.clientWidth + 1)));
+      assert.equal(fits, true, "time and authorization text must stay inside the table cell");
+      await page.screenshot({ path: path.join(directory, `shops-${width}.png`) });
+    }
+    await openView(page, "home");
+    await page.waitForSelector("#homeResourceBody .resource-total-uptime");
+    assert.equal(await page.locator("#homeResourceBody .resource-total-uptime").first().textContent(), "1天1小时");
+    assert.equal(await page.locator("#homeResourceBody .resource-authorization-count").first().textContent(), "本版重授权 3 次");
+    assertDesktopEvidence(evidence);
+    const proof = { ok: true, scope: "shop-lifecycle", version: "0.5.0", desktop_widths: [1920, 1440, 1366, 1280, 1024],
+      cases: ["cumulative-kept-after-reauth", "current-process-independent", "authorization-age-independent", "legacy-count-since-version", "new-first-authorization", "paused-total-kept", "unknown-not-zero", "home-and-shops-consistent"],
+      files: Object.fromEntries(["frontend/assets/app.js", "frontend/assets/app.css", "frontend/index.html"].map(name => [name, createHash("sha256").update(fs.readFileSync(path.join(repoRoot, name))).digest("hex")])) };
+    fs.writeFileSync(path.join(directory, "results.json"), JSON.stringify(proof, null, 2));
+    console.log(JSON.stringify(proof));
+  } catch (error) {
+    await reportDesktopFailure(page, "shop-lifecycle", error, evidence);
+    throw error;
+  } finally { await page.close(); Object.assign(fixtures, saved); }
+}
+
+async function checkReleaseNotice(browser, baseUrl) {
+  const saved = { ...fixtures };
+  fixtures.version = { ...structuredClone(fixtures.version), version: "0.5.0" };
+  fixtures.releaseNoticeRequired = true;
+  fixtures.releaseNoticeAcknowledgements = new Map();
+  fixtures.releaseNoticeReads = [];
+  fixtures.releaseNoticeAckRequests = [];
+  fixtures.releaseNoticeAckResponses = [];
+  const noticeContext = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1, serviceWorkers: "block" });
+  const { page, evidence } = await desktopContractPage({ newPage: () => noticeContext.newPage() }, baseUrl);
+  const directory = path.join(resultRoot, "release-notice");
+  fs.mkdirSync(directory, { recursive: true });
+  let pendingAck = null;
+  let secondTab = null;
+  const waitOpen = () => page.waitForSelector("#releaseNoticeDialog[open]");
+  try {
+    await page.addInitScript(() => {
+      window.__noticeCopies = [];
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async value => { window.__noticeCopies.push(value); } } });
+    });
+    await desktopLogin(page, fixtures.me.username);
+    await waitOpen();
+    assert.equal(await page.locator("#releaseNoticeVersion").textContent(), "v0.5.0");
+    assert.equal(await page.locator("#releaseNoticeSubtitle").count(), 0, "removed promotional subtitle must not render or leave a placeholder");
+    assert.equal(await page.locator("#releaseNoticeHighlights li").count(), 4);
+    assert.match(await page.locator("#releaseNoticeDialog").innerText(), /电子商务交流群/);
+    assert.match(await page.locator("#releaseNoticeDialog").innerText(), /互相交流学习/);
+    assert.equal(await page.locator("#releaseNoticeQQ").textContent(), "1125134674");
+    assert.equal(await page.locator("#releaseNoticeWechat").textContent(), "tswawa9595");
+    assert.equal(await page.locator("#releaseNoticeGithub").getAttribute("href"), "https://github.com/tswawa/xianyu-saas");
+    assert.equal(await page.locator("#releaseNoticeGithub").getAttribute("target"), "_blank");
+    assert.equal(await page.locator("#releaseNoticeGithub").getAttribute("rel"), "noopener noreferrer");
+    assert.equal(await page.locator('#releaseNoticeDialog [data-close-dialog], #releaseNoticeDialog [aria-label*="关闭"]').count(), 0);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "releaseNoticeTitle");
+    await page.keyboard.press("Escape");
+    await page.mouse.click(8, 8);
+    assert.equal(await page.locator("#releaseNoticeDialog").isVisible(), true);
+    assert.equal(fixtures.releaseNoticeAckRequests.length, 0, "Escape/backdrop must never acknowledge");
+    await page.evaluate(() => document.querySelector("#releaseNoticeDialog").close());
+    await waitOpen();
+    assert.equal(fixtures.releaseNoticeAckRequests.length, 0, "a programmatic close cannot persist an acknowledgement");
+    await page.reload({ waitUntil: "networkidle" });
+    await waitOpen();
+    assert.equal(fixtures.releaseNoticeAckRequests.length, 0, "refreshing an unread notice must show it again");
+    await page.locator('[data-release-copy="qq_group"]').click();
+    await page.locator('[data-release-copy="wechat_public_id"]').click();
+    assert.deepEqual(await page.evaluate(() => window.__noticeCopies), ["1125134674", "tswawa9595"]);
+    assert.equal(fixtures.releaseNoticeAckRequests.length, 0, "contact actions cannot acknowledge");
+    assert.equal(await page.locator("#releaseNoticeDialog").isVisible(), true);
+    const sizes = [{ width: 1920, height: 1080 }, { width: 1440, height: 900 }, { width: 1366, height: 768 }, { width: 1280, height: 720 }, { width: 1024, height: 768 }];
+    for (const viewport of sizes) {
+      await page.setViewportSize(viewport);
+      await page.locator("#releaseNoticeCopyStatus").evaluate(node => { node.textContent = ""; });
+      const bounds = await page.locator("#releaseNoticeDialog").evaluate(dialog => {
+        const rect = dialog.getBoundingClientRect();
+        const button = dialog.querySelector("#acknowledgeReleaseNotice").getBoundingClientRect();
+        return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, viewportWidth: innerWidth, viewportHeight: innerHeight,
+          buttonVisible: button.top >= 0 && button.bottom <= innerHeight,
+          backdrop: getComputedStyle(dialog, "::backdrop").backgroundColor,
+          overflow: [...dialog.querySelectorAll("h2,h3,p,strong,button,a")].filter(node => node.getClientRects().length && node.scrollWidth > node.clientWidth + 2).map(node => node.id || node.className) };
+      });
+      assert.ok(Math.abs(bounds.x + bounds.width / 2 - viewport.width / 2) <= 2, "notice must be horizontally centered");
+      assert.ok(Math.abs(bounds.y + bounds.height / 2 - viewport.height / 2) <= 2, "notice must be vertically centered");
+      assert.ok(bounds.y >= 0 && bounds.x >= 0 && bounds.height <= viewport.height);
+      assert.equal(bounds.buttonVisible, true);
+      assert.match(bounds.backdrop, /rgba\(.+, 0\.42\)/);
+      assert.deepEqual(bounds.overflow, []);
+      await assertNoOverflow(page, `release notice desktop ${viewport.width}`);
+      await page.screenshot({ path: path.join(directory, `notice-${viewport.width}.png`) });
+    }
+    fixtures.releaseNoticeAckResponses.push({ status: 503, body: { detail: { code: "release_notice_save_failed", message: "确认未保存，请重试" } } });
+    evidence.allowedFailures.push({ path: "/api/version/notice/acknowledge", status: 503 });
+    await desktopApiClick(page, "#acknowledgeReleaseNotice", "/api/version/notice/acknowledge", "POST", 503);
+    await page.waitForFunction(() => document.querySelector("#releaseNoticeMessage")?.textContent.includes("确认未保存"));
+    assert.equal(await page.locator("#releaseNoticeDialog").isVisible(), true);
+    assert.equal(fixtures.releaseNoticeAcknowledgements.size, 0);
+    await page.reload({ waitUntil: "networkidle" });
+    await waitOpen();
+    const previousPosts = fixtures.releaseNoticeAckRequests.length;
+    pendingAck = holdUpdateResponse("POST", "/api/version/notice/acknowledge");
+    await page.evaluate(() => { const button = document.querySelector("#acknowledgeReleaseNotice"); button.click(); button.click(); });
+    await pendingAck.started();
+    assert.equal(await page.locator("#acknowledgeReleaseNotice").isDisabled(), true);
+    assert.equal(await page.locator("#releaseNoticeDialog").isVisible(), true, "wait for durable server acknowledgement before dismissing");
+    pendingAck.release();
+    pendingAck = null;
+    await page.waitForSelector("#releaseNoticeDialog", { state: "hidden" });
+    assert.equal(fixtures.releaseNoticeAckRequests.length, previousPosts + 1, "duplicate clicks send exactly one confirmation");
+    assert.deepEqual(fixtures.releaseNoticeAckRequests.at(-1).payload, { version: "0.5.0", acknowledged: true });
+    await page.reload({ waitUntil: "networkidle" });
+    assert.equal(await page.locator("#releaseNoticeDialog").isVisible(), false);
+    assert.equal(await page.evaluate(() => Object.keys(localStorage).some(key => /release.*notice|notice.*ack/i.test(key))), false, "server acknowledgement is not a browser-only marker");
+    fixtures.version.version = "0.5.1";
+    fixtures.version.release_notes = '<img src=x onerror="window.__noticeInjected=true"> 新版本更新记录';
+    await page.reload({ waitUntil: "networkidle" });
+    await waitOpen();
+    assert.equal(await page.locator("#releaseNoticeVersion").textContent(), "v0.5.1");
+    assert.match(await page.locator("#releaseNoticeNotes").textContent(), /新版本更新记录/);
+    assert.equal(await page.locator("#releaseNoticeNotes img").count(), 0);
+    assert.equal(await page.evaluate(() => window.__noticeInjected), undefined);
+    pendingAck = holdUpdateResponse("POST", "/api/version/notice/acknowledge");
+    await page.click("#acknowledgeReleaseNotice");
+    await pendingAck.started();
+    await page.evaluate(() => document.querySelector("#logoutButton").click());
+    await page.waitForSelector("#authScreen:not([hidden])");
+    fixtures.me = { ...fixtures.me, username: "notice-second-owner" };
+    await desktopLogin(page, fixtures.me.username);
+    await waitOpen();
+    pendingAck.release();
+    pendingAck = null;
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator("#releaseNoticeDialog").isVisible(), true, "late previous-user confirmation cannot dismiss the new user's notice");
+    assert.equal(fixtures.releaseNoticeAcknowledgements.has("notice-second-owner:0.5.1"), false);
+    secondTab = await page.context().newPage();
+    await routeOfflineMock(secondTab, baseUrl, evidence.externalRequests);
+    await secondTab.goto(baseUrl, { waitUntil: "networkidle" });
+    await secondTab.waitForSelector("#releaseNoticeDialog[open]");
+    await page.bringToFront();
+    await desktopApiClick(page, "#acknowledgeReleaseNotice", "/api/version/notice/acknowledge");
+    await page.waitForSelector("#releaseNoticeDialog", { state: "hidden" });
+    await secondTab.bringToFront();
+    await secondTab.waitForSelector("#releaseNoticeDialog", { state: "hidden" });
+    const proof = { ok: true, scope: "release-notice", desktop_widths: sizes.map(size => size.width),
+      cases: ["centered-translucent-backdrop", "updates-and-public-contacts", "clipboard-controls", "escape-backdrop-not-ack", "refresh-unread-repeats", "save-failure-keeps-open", "explicit-ack-once", "next-version-repeats", "notes-as-text", "user-isolation", "late-ack-fenced", "cross-tab-server-confirmation"],
+      files: Object.fromEntries(["frontend/assets/app.js", "frontend/assets/app.css", "frontend/index.html", "frontend/assets/release-notice.json"].map(name => [name, createHash("sha256").update(fs.readFileSync(path.join(repoRoot, name))).digest("hex")])) };
+    assertDesktopEvidence(evidence);
+    fs.writeFileSync(path.join(directory, "results.json"), JSON.stringify(proof, null, 2));
+    console.log(JSON.stringify(proof));
+  } catch (error) {
+    await reportDesktopFailure(page, "release-notice", error, evidence);
+    throw error;
+  } finally {
+    pendingAck?.release();
+    if (secondTab) await secondTab.close();
+    await page.close();
+    await noticeContext.close();
+    Object.assign(fixtures, saved);
+  }
+}
+
 async function run() {
+  if (noticePreviewScope) {
+    fixtures.releaseNoticeRequired = true;
+    fixtures.version = { ...fixtures.version, version: releaseNoticeSource.version, release_notes: "" };
+    fixtures.productionCsp = true;
+    fixtures.messages = [];
+  }
   const server = createServer();
   const port = await listen(server);
+  if (noticePreviewScope) {
+    const status = { url: `http://127.0.0.1:${port}/xianyu-saas/`, reset_url: `http://127.0.0.1:${port}/__preview/reset-notice`, scope: "local-preview-only", pid: process.pid };
+    const directory = path.join(repoRoot, "test-results/release-notice-preview");
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, "server.json"), JSON.stringify(status, null, 2));
+    console.log(JSON.stringify(status));
+    process.on("SIGTERM", () => server.close(() => process.exit(0)));
+    process.on("SIGINT", () => server.close(() => process.exit(0)));
+    return;
+  }
   if (mockOnlyScope) {
     let mockBrowser;
     try {
@@ -5623,6 +6342,22 @@ async function run() {
   let expectedManualReplyNotFoundConsole = 0;
   let expectedManualReplyNotFoundResponses = 0;
   try {
+    if (process.env.SAAS_UI_SCOPE === "release-notice") {
+      await checkReleaseNotice(browser, `http://127.0.0.1:${port}/xianyu-saas/`);
+      return;
+    }
+    if (process.env.SAAS_UI_SCOPE === "shop-lifecycle") {
+      await checkShopLifecycle(browser, `http://127.0.0.1:${port}/xianyu-saas/`);
+      return;
+    }
+    if (process.env.SAAS_UI_SCOPE === "desktop-100") {
+      await checkDesktop100(browser, `http://127.0.0.1:${port}/xianyu-saas/`);
+      return;
+    }
+    if (process.env.SAAS_UI_SCOPE === "cards-fulfillment") {
+      await checkCardsFulfillment(browser, `http://127.0.0.1:${port}/xianyu-saas/`);
+      return;
+    }
     if (docsCaptureScope) {
       await captureDocs(browser, `http://127.0.0.1:${port}/xianyu-saas/`);
       return;
@@ -5891,26 +6626,27 @@ async function run() {
     const panTemplateCard = page.locator('[data-template-id="tpl-2"]');
     assert.match(await redeemTemplateCard.textContent(), /卡密自动发货模板/);
     assert.match(await redeemTemplateCard.textContent(), /已绑定 23 个商品/);
-    assert.match(await redeemTemplateCard.textContent(), /类型兑换码/);
+    assert.match(await redeemTemplateCard.textContent(), /类型卡密/);
     assert.match(await redeemTemplateCard.textContent(), /感谢购买！系统将自动发送兑换码。/);
-    assert.match(await panTemplateCard.textContent(), /类型网盘资料/);
+    assert.match(await panTemplateCard.textContent(), /类型网盘资源/);
     assert.match(await panTemplateCard.textContent(), /付款后发送网盘链接与提取码。/);
-    assert.doesNotMatch(await panTemplateCard.textContent(), /类型兑换码/, "pan resource_match tags must not be mistaken for a redeem pool");
+    assert.doesNotMatch(await panTemplateCard.textContent(), /类型卡密/, "pan resource_match tags must not be mistaken for a redeem pool");
     assert.equal(await redeemTemplateCard.locator("[data-template-edit]").count(), 1, "each template card has an edit button");
     await assertNoOverflow(page, "templates free desktop");
     await waitForPanelSettled(page);
     await captureScreenshot(page, { path: path.join(resultRoot, "templates-free-desktop.png"), fullPage: true });
 
-    assert.equal(await page.locator('form[name="automationTemplateForm"] [name="delivery-type"]').inputValue(), "redeem", "the static template form must use the canonical redeem default");
+    assert.equal(await page.locator('form[name="automationTemplateForm"] [name="delivery-type"]').inputValue(), "material", "new templates default to explicit fixed text");
     await page.click("#createTemplateButton");
     await page.waitForSelector("#templateEditorDialog[open]");
-    assert.deepEqual(await page.locator("#templateCardPoolSelect option").allTextContents(), ["无（纯话术/网盘链接）", "默认卡密池"], "opening the template editor directly must await card-pool data");
-    assert.equal(await page.inputValue("#templateDeliveryTypeInput"), "redeem", "the first editor open must keep the static canonical default");
-    assert.equal(fixtures.cardGetRequests.filter((accountKey) => accountKey === "default").length, 1, "initial refresh, template entry, and editor open must share one card-pool GET");
+    assert.deepEqual(await page.locator("#templateCardPoolSelect option").allTextContents(), ["请选择卡密池", "默认卡密池"], "opening the template editor must await card-pool data");
+    assert.equal(await page.inputValue("#templateDeliveryTypeInput"), "material");
+    assert.equal(fixtures.cardGetRequests.filter((accountKey) => accountKey === "default").length, 2, "opening an editor revalidates a previously cached card registry once");
     await page.fill("#templateNameInput", "新建网盘模板");
-    await page.fill("#templateDeliveryInput", "保存后回显的网盘资料说明");
-    await page.selectOption("#templateCardPoolSelect", "");
-    assert.equal(await page.inputValue("#templateDeliveryTypeInput"), "pan", "clearing the pool explicitly switches the canonical type to pan");
+    await page.selectOption("#templateDeliveryTypeInput", "pan");
+    await page.fill("#templateDescriptionInput", "保存后回显的网盘资料说明");
+    await page.selectOption("#templatePanResourceSelect", "pan:fixture");
+    assert.equal(await page.inputValue("#templateDeliveryTypeInput"), "pan", "pan requires an explicit type and resource");
     await page.check('#templateProductPicker [data-template-product="100003"]');
     const createPanTemplateResponse = page.waitForResponse((response) => response.url().endsWith("/api/bot/templates") && response.request().method() === "PUT");
     await page.click("#templateEditorCommit");
@@ -5918,16 +6654,19 @@ async function run() {
     await page.waitForFunction(() => document.querySelector("#templateEditorDialog")?.open !== true);
     await page.waitForFunction((count) => document.querySelectorAll("#templateGrid .template-card").length === count, fixtures.templates.length);
     const createdPanTemplate = fixtures.templateRequests.find((req) => req.method === "PUT" && req.template.name === "新建网盘模板")?.template;
-    assert.equal(createdPanTemplate?.delivery, "pan", "creating without a card pool must submit canonical pan");
-    assert.deepEqual(createdPanTemplate?.resource_match, ["新建网盘模板"]);
-    assert.match(await page.locator(`[data-template-id="${createdPanTemplate.id}"]`).textContent(), /类型网盘资料/);
+    assert.equal(createdPanTemplate?.delivery, "pan", "the explicit pan choice must submit canonical pan");
+    assert.deepEqual(createdPanTemplate?.resource_match, ["网盘资源模板"]);
+    assert.match(await page.locator(`[data-template-id="${createdPanTemplate.id}"]`).textContent(), /类型网盘资源/);
     assert.match(await page.locator(`[data-template-id="${createdPanTemplate.id}"]`).textContent(), /保存后回显的网盘资料说明/);
 
     await page.click("#createTemplateButton");
     await page.waitForSelector("#templateEditorDialog[open]");
     await page.fill("#templateNameInput", "新建兑换码模板");
-    await page.fill("#templateDeliveryInput", "保存后回显的兑换码说明");
-    assert.equal(await page.inputValue("#templateCardPoolSelect"), "默认卡密池", "the canonical redeem default selects the available pool without user type changes");
+    await page.selectOption("#templateDeliveryTypeInput", "redeem");
+    await page.selectOption("#templateCardPoolSelect", "pool-1");
+    await page.fill("#templateDeliveryInput", "实际发送的卡密话术");
+    await page.fill("#templateDescriptionInput", "保存后回显的兑换码说明");
+    assert.equal(await page.inputValue("#templateCardPoolSelect"), "pool-1", "pool identity, not its display name, is submitted");
     assert.equal(await page.inputValue("#templateDeliveryTypeInput"), "redeem");
     await page.check('#templateProductPicker [data-template-product="100001"]');
     const createRedeemTemplateResponse = page.waitForResponse((response) => response.url().endsWith("/api/bot/templates") && response.request().method() === "PUT");
@@ -5938,7 +6677,7 @@ async function run() {
     const createdRedeemTemplate = fixtures.templateRequests.find((req) => req.method === "PUT" && req.template.name === "新建兑换码模板")?.template;
     assert.equal(createdRedeemTemplate?.delivery, "redeem", "creating with a card pool must submit canonical redeem");
     assert.equal(Object.prototype.hasOwnProperty.call(createdRedeemTemplate, "resource_match"), false);
-    assert.match(await page.locator(`[data-template-id="${createdRedeemTemplate.id}"]`).textContent(), /类型兑换码/);
+    assert.match(await page.locator(`[data-template-id="${createdRedeemTemplate.id}"]`).textContent(), /类型卡密/);
     assert.match(await page.locator(`[data-template-id="${createdRedeemTemplate.id}"]`).textContent(), /保存后回显的兑换码说明/);
 
     await page.click('[data-template-edit="tpl-1"]');
@@ -6265,6 +7004,7 @@ async function run() {
     await page.fill("#cardsPoolNameInput", "默认卡密池");
     await page.fill("#cardsNoteInput", "批量测试备注");
     await page.fill("#cardsCodesInput", "CODE-001\nCODE-002\n  \nCODE-001");
+    if (await page.locator("#cardsPauseResumeGroup").isVisible()) await page.check("#cardsPauseResume");
     const importCardsResponse = page.waitForResponse((response) => response.url().endsWith("/api/bot/cards") && response.request().method() === "PUT");
     await page.click("#cardsEditorCommit");
     await importCardsResponse;
@@ -6287,11 +7027,12 @@ async function run() {
     await page.waitForFunction(() => document.querySelector("#cardsList .cards-row-name strong")?.textContent === "运营卡密池");
     await page.fill("#cardsCreateName", "新建卡密池");
     await page.fill("#cardsCreateNote", "还没有导入卡密");
-    const createPoolResponse = page.waitForResponse((response) => response.url().endsWith("/api/bot/cards") && response.request().method() === "PUT");
+    const createPoolResponse = page.waitForResponse((response) => response.url().endsWith("/api/bot/cards") && response.request().method() === "POST");
     await page.click("#cardsCreateSubmit");
     await createPoolResponse;
-    assert.ok(fixtures.cardRequests.some((req) => req.name === "新建卡密池" && Array.isArray(req.codes) && req.codes.length === 0), "gemini-style pool creation allows an empty pool");
-    await page.waitForFunction(() => document.querySelector("#cardsList .cards-row-name strong")?.textContent === "新建卡密池");
+    assert.ok(fixtures.cardRequests.some((req) => req.method === "POST" && req.name === "新建卡密池" && Array.isArray(req.codes) && req.codes.length === 0), "new empty pools require their own identity");
+    await page.waitForFunction(() => document.querySelectorAll("#cardsList .cards-row").length === 2);
+    assert.equal(await page.locator('[data-cards-id="pool-1"] .cards-row-name strong').textContent(), "运营卡密池");
 
     // 店铺管理 is a dedicated workspace. Creation uses a friendly name only,
     // while subsequent requests carry the opaque account scope.
@@ -6453,7 +7194,7 @@ async function run() {
     await openView(page, "templates");
     await page.click("#createTemplateButton");
     await page.waitForSelector("#templateEditorDialog[open]");
-    assert.deepEqual(await page.locator("#templateCardPoolSelect option").allTextContents(), ["无（纯话术/网盘链接）", "新建卡密池"], "switching accounts must not retain the previous shop pool data");
+    assert.deepEqual(await page.locator("#templateCardPoolSelect option").allTextContents(), ["请选择卡密池", "运营卡密池", "新建卡密池"], "switching accounts restores that shop's full registry without retaining foreign pools");
     assert.equal(await page.locator('#templateCardPoolSelect option:has-text("备用店卡密池")').count(), 0);
     await page.click('#templateEditorDialog [data-close-dialog="templateEditorDialog"]');
     await openView(page, "shops");

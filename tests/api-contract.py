@@ -244,6 +244,14 @@ class FakeQrLogins:
         self._get(user_id, login_id)
         return b'<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h10v10z"/></svg>'
 
+    def verification_image(self, user_id, login_id, account_key="default"):
+        self._get(user_id, login_id)
+        if account_key != "default":
+            raise app.XianyuLoginError("login_not_found")
+        return base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQ6QAAAAASUVORK5CYII="
+        )
+
     def poll(self, user_id, login_id):
         item = self._get(user_id, login_id)
         item["polls"] += 1
@@ -574,6 +582,20 @@ def main():
     assert qr_image.headers["cache-control"] == "no-store"
     assert qr_image.headers["content-security-policy"] == "default-src 'none'"
     assert b"<script" not in qr_image.content.lower()
+    verification_path = f"/api/bot/login/{login_id}/verification.png"
+    verification_image = client.get(verification_path)
+    assert verification_image.status_code == 200
+    assert verification_image.headers["content-type"] == "image/png"
+    assert "no-store" in verification_image.headers["cache-control"]
+    assert verification_image.headers["x-content-type-options"] == "nosniff"
+    assert verification_image.content.startswith(b"\x89PNG\r\n\x1a\n")
+    assert TestClient(app.app).get(verification_path).status_code == 401
+    assert client.get(verification_path, headers={"X-Shop-Account": "unknown-shop"}).status_code == 404
+    foreign_login = "qr-verification-foreign00000000000000000000"
+    fake_qr_logins.sessions[foreign_login] = {"user_id": user_id + 10000, "polls": 0}
+    assert client.get(f"/api/bot/login/{foreign_login}/verification.png").status_code == 404
+    fake_qr_logins.sessions.pop(foreign_login)
+    assert client.get("/api/bot/login/qr-contract-missing-000000000000000/verification.png").status_code == 404
     assert client.get("/api/bot/login/qr-contract-missing-000000000000000/status").status_code == 404
     assert client.get(f"/api/bot/login/{login_id}/status").json()["status"] == "waiting"
     assert client.get(f"/api/bot/login/{login_id}/status").json()["status"] == "scanned"
@@ -1197,7 +1219,7 @@ def main():
     app.sync_shop = failed_shop_sync
     failed = client.put(
         "/api/bot/cookies",
-        json={"cookies": "unb=999999; _m_h5_tk=expired-token_abc"},
+        json={"cookies": "unb=123456; _m_h5_tk=expired-token_abc"},
     )
     assert failed.status_code == 422
     assert bot_manager.read_secret(user_id, "cookies.txt") == previous_cookie
@@ -1571,13 +1593,15 @@ def main():
     assert client.put("/api/bot/products", json={"products": {"types": [{"delivery": "redeem", "item_ids": ["100002"]}]}}).status_code == 200
     assert json.loads((tenant_dir / "products_config.json").read_text())["types"][0]["item_ids"] == ["100002"]
 
-    # Switching to a different seller account clears old fulfillment mappings.
+    # A different seller must never erase an existing shop's material.
+    before_wrong_seller = (tenant_dir / "products_config.json").read_bytes()
     switched = client.put(
         "/api/bot/cookies",
         json={"cookies": "unb=999999; _m_h5_tk=new-token_abc; sid=contract"},
     )
-    assert switched.status_code == 200
-    assert json.loads((tenant_dir / "products_config.json").read_text()) == {"types": []}
+    assert switched.status_code == 409
+    assert switched.json()["detail"]["code"] == "shop_identity_mismatch"
+    assert (tenant_dir / "products_config.json").read_bytes() == before_wrong_seller
 
     with sqlite3.connect(tenant_dir / "chat_history.db") as con:
         con.execute(

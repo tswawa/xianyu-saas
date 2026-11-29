@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import tempfile
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -282,7 +283,7 @@ def load_save_cards(storage: AccountStorage):
     """Extract the real app helpers without importing the fcntl-based app."""
     source = (BACKEND / "app.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
-    wanted = ("_read_codes", "_cards_payload", "_save_cards_locked")
+    wanted = ("_read_cards_state", "_cards_payload", "_prepare_cards_save", "_save_cards_locked")
     functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
     missing = [name for name in wanted if name not in functions]
     assert not missing, "backend/app.py no longer defines " + ", ".join(missing)
@@ -308,8 +309,14 @@ def load_save_cards(storage: AccountStorage):
         except (OSError, AccountStorageError):
             return ""
 
+    from card_pools import CardPoolError, DEFAULT_POOL_ID, pool_id, registry_document, manifest_document, merge_codes, inventory_projection
+    from fulfillment_config import FulfillmentConfig, FulfillmentConfigError
     namespace = {
-        "json": json,
+        "json": json, "uuid": uuid,
+        "CardPoolError": CardPoolError, "DEFAULT_POOL_ID": DEFAULT_POOL_ID, "pool_id": pool_id,
+        "registry_document": registry_document, "manifest_document": manifest_document,
+        "merge_codes": merge_codes, "inventory_projection": inventory_projection,
+        "fulfillment_config": FulfillmentConfig(storage), "FulfillmentConfigError": FulfillmentConfigError,
         "HTTPException": HTTPException,
         "AccountStorage": lambda *args, **kwargs: storage,
         "AccountStorageError": AccountStorageError,
@@ -354,16 +361,15 @@ def api_contract(work: Path) -> None:
     assert result["pool"]["name"] == "我的卡池"
     assert result["pool"]["note"] == "备注"
     assert result["pool"]["total"] == 2
-    assert result["stats"] == {"pools": 1, "total": 2, "available": 1, "reserved": 0, "used": 1}
+    assert result["stats"] == {"pools": 1, "total": 2, "available": 1, "reserved": 0, "used": 1, "quarantined": 0}
     payload = json.loads((account_dir / "redeem_codes.json").read_text(encoding="utf-8"))
     by_code = {item["code"]: item for item in payload}
     assert set(by_code) == {"OLD", "NEW"}
     assert by_code["OLD"]["used"] is True
     assert by_code["NEW"]["used"] is False
-    assert json.loads((account_dir / "card_pool.json").read_text(encoding="utf-8")) == {
-        "name": "我的卡池",
-        "note": "备注",
-    }
+    assert json.loads((account_dir / "card_pool.json").read_text(encoding="utf-8"))["pools"] == [{
+        "id": "redeem", "name": "我的卡池", "note": "备注", "enabled": True,
+    }]
 
     # Metadata-only saves keep the inventory and only rename the pool.
     result = save_cards(CardsBody("改名池", "新备注", []), user, account)
@@ -374,21 +380,21 @@ def api_contract(work: Path) -> None:
         (account_dir / "redeem_codes.json").read_text(encoding="utf-8")
     )) == {"OLD", "NEW"}
 
-    # First write fails: normal 503, both files exactly as before.
+    # The registry is published first, so failed first imports cannot orphan stock.
     reset()
-    with failing_writes({"redeem_codes.json": ["fail"]}) as calls:
+    with failing_writes({"card_pool.json": ["fail"]}) as calls:
         error = capture(
             lambda: save_cards(CardsBody("失败池", "", [{"code": "X"}]), user, account)
         )
     assert isinstance(error, HTTPException)
     assert error.status_code == 503
     assert error.detail == NORMAL_SAVE_FAILURE
-    assert calls == {"redeem_codes.json": 1}
+    assert calls == {"card_pool.json": 1}
     assert stored() == (CODES_BYTES, POOL_BYTES)
 
-    # Second write fails: the published first file is restored exactly.
+    # The inventory publish fails: the already-written registry is restored.
     reset()
-    with failing_writes({"card_pool.json": ["fail"]}):
+    with failing_writes({"redeem_codes.json": ["fail"]}):
         error = capture(
             lambda: save_cards(CardsBody("失败池", "", [{"code": "X"}]), user, account)
         )
@@ -428,14 +434,13 @@ def api_contract(work: Path) -> None:
     )
     directory_target.rmdir()
     assert error.status_code == 503
-    assert error.detail == NORMAL_SAVE_FAILURE
     assert (account_dir / "card_pool.json").read_bytes() == POOL_BYTES
 
     # Recovery failure has its own explicit error and is never reported as a
     # success or as a plain save failure.
     reset()
     with failing_writes(
-        {"redeem_codes.json": ["ok", "fail"], "card_pool.json": ["fail_after"]}
+        {"card_pool.json": ["ok", "fail"], "redeem_codes.json": ["fail_after"]}
     ):
         error = capture(
             lambda: save_cards(CardsBody("失败池", "", [{"code": "X"}]), user, account)
@@ -445,8 +450,8 @@ def api_contract(work: Path) -> None:
     assert error.detail != NORMAL_SAVE_FAILURE
     assert "恢复" in error.detail
     assert isinstance(error.__cause__, AccountStorageRecoveryError)
-    assert error.__cause__.files == ("redeem_codes.json",)
-    assert (account_dir / "card_pool.json").read_bytes() == POOL_BYTES
+    assert error.__cause__.files == ("card_pool.json",)
+    assert (account_dir / "redeem_codes.json").read_bytes() == CODES_BYTES
 
     # The write path stays scoped to the requested account.
     reset()

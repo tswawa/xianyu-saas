@@ -38,6 +38,12 @@ npm run test:analytics
 npm run test:product-batch
 npm run test:templates-cards
 npm run test:card-pool-save
+npm run test:identity
+npm run test:lifecycle
+npm run test:notice
+npm run test:login-transport
+npm run test:card-pools
+npm run test:desktop-100
 npm run test:deploy
 npm run test:docker-install
 npm run test:worker

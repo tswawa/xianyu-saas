@@ -2,6 +2,7 @@ import json
 import hashlib
 import math
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -31,6 +32,7 @@ class DeliveryReservation:
     verified_at: Optional[float] = None
     platform_status: Optional[str] = None
     paid_amount: Optional[str] = None
+    pool_id: str = "redeem"
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,7 @@ class DeliveryStore:
     INBOUND_COMPLETED_RETENTION = 30 * 86400
     MAX_INBOUND_ATTEMPTS = 5
     MAX_DELIVERY_PAYLOAD_CHARS = 16 * 1024
+    POOL_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
     INBOUND_RETRY_BASE_SECONDS = 5
     IDEMPOTENCY_RETENTION_SECONDS = 90 * 86400
     LLM_WINDOW_SECONDS = 3600
@@ -105,6 +108,7 @@ class DeliveryStore:
             "inventory_marked_used",
             "inventory_removed_from_manifest",
             "inventory_state_changed",
+            "inventory_pool_changed",
             "cancelled_during_send",
             "cancelled_after_send_attempt",
             "manual_takeover_before_send",
@@ -182,6 +186,7 @@ class DeliveryStore:
                 CREATE TABLE IF NOT EXISTS inventory (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     kind TEXT NOT NULL,
+                    pool_id TEXT NOT NULL DEFAULT 'redeem',
                     secret TEXT NOT NULL,
                     status TEXT NOT NULL,
                     reservation_key TEXT,
@@ -202,6 +207,7 @@ class DeliveryStore:
                     buyer_id TEXT,
                     item_id TEXT,
                     delivery_type TEXT,
+                    pool_id TEXT NOT NULL DEFAULT 'redeem',
                     delivery_payload TEXT,
                     quantity INTEGER NOT NULL DEFAULT 1,
                     status TEXT NOT NULL,
@@ -303,11 +309,16 @@ class DeliveryStore:
                 ("paid_amount", "TEXT"),
                 ("platform_shipped_at", "REAL"),
                 ("platform_ship_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("pool_id", "TEXT NOT NULL DEFAULT 'redeem'"),
             ):
                 if column not in columns:
                     conn.execute(
                         f"ALTER TABLE delivery_events ADD COLUMN {column} {declaration}"
                     )
+            inventory_columns = {row["name"] for row in conn.execute("PRAGMA table_info(inventory)")}
+            if "pool_id" not in inventory_columns:
+                conn.execute("ALTER TABLE inventory ADD COLUMN pool_id TEXT NOT NULL DEFAULT 'redeem'")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_inventory_pool_available ON inventory(kind,pool_id,status,id)")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_delivery_platform_order
@@ -395,7 +406,7 @@ class DeliveryStore:
             return None
         except DeliveryStoreError:
             raise
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise DeliveryStoreError(f"invalid state file: {Path(path).name}") from exc
 
     def import_inventory(self, path: str, kind: str) -> int:
@@ -406,6 +417,10 @@ class DeliveryStore:
             raise DeliveryStoreError(
                 f"required inventory file is missing: {Path(path).name}"
             )
+        if isinstance(payload, dict):
+            if payload.get("version") != 2 or not isinstance(payload.get("codes"), list):
+                raise DeliveryStoreError("unsupported inventory document")
+            payload = payload["codes"]
         if not isinstance(payload, list):
             raise DeliveryStoreError(f"inventory file must contain a list: {Path(path).name}")
 
@@ -417,10 +432,14 @@ class DeliveryStore:
             if "used" in item and not isinstance(item["used"], bool):
                 raise DeliveryStoreError(f"inventory used flag is invalid: {Path(path).name}")
             secret = item["code"].strip()
+            identifier = item.get("pool_id", "redeem")
+            if (not isinstance(identifier, str) or not self.POOL_ID_PATTERN.fullmatch(identifier)
+                    or len(secret) > 512 or any(char in secret for char in "\r\n\x00")):
+                raise DeliveryStoreError("invalid inventory pool or code")
             if secret in seen:
                 raise DeliveryStoreError(f"inventory contains duplicate entries: {Path(path).name}")
             seen.add(secret)
-            rows.append((secret, "legacy_used" if item.get("used", False) else "available"))
+            rows.append((secret, "legacy_used" if item.get("used", False) else "available", identifier))
 
         now = self.now_fn()
         with self._transaction() as conn:
@@ -428,19 +447,21 @@ class DeliveryStore:
             existing = {
                 row["secret"]: row
                 for row in conn.execute(
-                    "SELECT id, secret, status FROM inventory WHERE kind = ?",
+                    "SELECT id, secret, status, pool_id FROM inventory WHERE kind = ?",
                     (kind,),
                 ).fetchall()
             }
-            for secret, status in rows:
+            for secret, status, identifier in rows:
                 current = existing.get(secret)
+                if current is not None and current["pool_id"] != identifier:
+                    raise DeliveryStoreError("inventory pool ownership cannot change")
                 if current is None:
                     conn.execute(
                         """
-                        INSERT INTO inventory(kind, secret, status, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?)
+                        INSERT INTO inventory(kind, pool_id, secret, status, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
                         """,
-                        (kind, secret, status, now, now),
+                        (kind, identifier, secret, status, now, now),
                     )
                     continue
                 if status == "legacy_used" and current["status"] in {
@@ -462,7 +483,7 @@ class DeliveryStore:
                     )
                     quarantined_inventory[current["id"]] = "inventory_marked_used"
 
-            incoming = {secret for secret, _status in rows}
+            incoming = {secret for secret, _status, _pool_id in rows}
             for secret, current in existing.items():
                 if secret in incoming or current["status"] not in {
                     "available",
@@ -1482,6 +1503,7 @@ class DeliveryStore:
         delivery_type: str,
         quantity: int = 1,
         delivery_payload: Optional[str] = None,
+        pool_id: str = "redeem",
     ) -> DeliveryReservation:
         if delivery_type not in {"redeem", "pan", "material"}:
             raise ValueError("unsupported delivery type")
@@ -1491,15 +1513,20 @@ class DeliveryStore:
             raise ValueError("automatic delivery supports 1..50 units per verified payment event")
         if delivery_type == "material" and quantity != 1:
             raise ValueError("material delivery supports exactly one unit")
-        if delivery_type in {"pan", "material"}:
-            if (
+        if delivery_type == "redeem" and (not isinstance(pool_id, str) or not self.POOL_ID_PATTERN.fullmatch(pool_id)):
+            raise ValueError("invalid inventory pool")
+        if delivery_type in {"pan", "material"} or delivery_payload is not None:
+            if delivery_type == "redeem" and delivery_payload == "":
+                delivery_payload = None
+            elif (
                 not isinstance(delivery_payload, str)
                 or not delivery_payload.strip()
                 or len(delivery_payload.strip()) > self.MAX_DELIVERY_PAYLOAD_CHARS
                 or "\x00" in delivery_payload
             ):
                 raise ValueError(f"{delivery_type} delivery requires a valid persisted payload")
-            delivery_payload = delivery_payload.strip()
+            if delivery_payload is not None:
+                delivery_payload = delivery_payload.strip()
         now = self.now_fn()
         with self._transaction() as conn:
             row = conn.execute(
@@ -1522,6 +1549,8 @@ class DeliveryStore:
             for field, value in (("buyer_id", buyer_id), ("item_id", item_id), ("delivery_type", delivery_type)):
                 if row[field] not in (None, str(value)):
                     raise DeliveryStoreError(f"payment event {field} mismatch")
+            if delivery_type == "redeem" and row["delivery_type"] is not None and row["pool_id"] != pool_id:
+                raise DeliveryStoreError("payment event inventory pool mismatch")
             if row["status"] in {"reserved", "retry", "sending"}:
                 if (
                     delivery_type in {"pan", "material"}
@@ -1544,21 +1573,21 @@ class DeliveryStore:
                 inventory_rows = conn.execute(
                     """
                     SELECT id FROM inventory
-                    WHERE kind = 'redeem' AND status = 'available'
+                    WHERE kind = 'redeem' AND pool_id = ? AND status = 'available'
                     ORDER BY id LIMIT ?
                     """,
-                    (quantity,),
+                    (pool_id, quantity),
                 ).fetchall()
                 if len(inventory_rows) < quantity:
                     # 库存不足整单转人工,绝不部分发送
                     conn.execute(
                         """
                         UPDATE delivery_events
-                        SET buyer_id = ?, item_id = ?, delivery_type = ?,
+                        SET buyer_id = ?, item_id = ?, delivery_type = ?, pool_id = ?,
                             status = 'manual_review', last_error = 'inventory_empty', updated_at = ?
                         WHERE order_key = ?
                         """,
-                        (str(buyer_id), str(item_id), delivery_type, now, order_key),
+                        (str(buyer_id), str(item_id), delivery_type, pool_id, now, order_key),
                     )
                     self._upsert_manual_review(
                         conn, order_key, "inventory_empty", now
@@ -1583,7 +1612,7 @@ class DeliveryStore:
             conn.execute(
                 """
                 UPDATE delivery_events
-                SET buyer_id = ?, item_id = ?, delivery_type = ?, delivery_payload = ?, quantity = ?,
+                SET buyer_id = ?, item_id = ?, delivery_type = ?, pool_id = ?, delivery_payload = ?, quantity = ?,
                     status = 'reserved', inventory_ids = ?, last_error = NULL, updated_at = ?
                 WHERE order_key = ?
                 """,
@@ -1591,6 +1620,7 @@ class DeliveryStore:
                     str(buyer_id),
                     str(item_id),
                     delivery_type,
+                    pool_id,
                     delivery_payload,
                     quantity,
                     json.dumps(inventory_ids),
@@ -1644,7 +1674,7 @@ class DeliveryStore:
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT status, delivery_type, quantity, inventory_ids FROM delivery_events WHERE order_key = ?",
+                "SELECT status, delivery_type, pool_id, quantity, inventory_ids FROM delivery_events WHERE order_key = ?",
                 (str(order_key),),
             ).fetchone()
             if row is None or row["status"] != "sending":
@@ -1662,9 +1692,9 @@ class DeliveryStore:
                 SELECT COUNT(*) AS count
                 FROM inventory
                 WHERE id IN ({placeholders})
-                  AND status = 'reserved' AND reservation_key = ?
+                  AND status = 'reserved' AND reservation_key = ? AND pool_id = ?
                 """,
-                (*inventory_ids, str(order_key)),
+                (*inventory_ids, str(order_key), row["pool_id"]),
             ).fetchone()["count"]
             return int(count) == len(inventory_ids)
         finally:
@@ -2033,4 +2063,5 @@ class DeliveryStore:
             verified_at=row["verified_at"],
             platform_status=row["platform_status"],
             paid_amount=row["paid_amount"],
+            pool_id=row["pool_id"],
         )

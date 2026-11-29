@@ -140,7 +140,10 @@ def main() -> None:
     assert redeem_template["id"].startswith("template-")
     assert "payload_set" not in redeem_template
 
-    # Create a pan template with a non-empty resource_match.
+    # A pan template must reference a real, account-local resource.
+    app.write_secret(user_id, "pan_links.json", json.dumps({"links": [{
+        "url": "https://pan.example.invalid/offline", "code": "fixture-code", "remark": "Fixture resource", "match": ["新款", "资料"]
+    }]}), "default")
     pan = client.put(
         "/api/bot/templates",
         json={
@@ -349,18 +352,14 @@ def main() -> None:
     # Card pool starts empty when the file does not exist.
     cards_empty = client.get("/api/bot/cards")
     assert cards_empty.status_code == 200, cards_empty.text
-    assert cards_empty.json() == {
-        "pool": {
-            "id": "redeem",
-            "name": "兑换码池",
-            "note": "",
-            "total": 0,
-            "available": 0,
-            "used": 0,
-            "enabled": True,
-        },
-        "stats": {"pools": 1, "total": 0, "available": 0, "reserved": 0, "used": 0},
+    empty_payload = cards_empty.json()
+    assert empty_payload["pool"] == {
+        "id": "redeem", "name": "兑换码池", "note": "", "total": 0,
+        "available": 0, "reserved": 0, "used": 0, "quarantined": 0, "enabled": True,
     }
+    assert empty_payload["pools"] == [empty_payload["pool"]]
+    assert len(empty_payload["revision"]) == 64
+    assert empty_payload["stats"] == {"pools": 1, "total": 0, "available": 0, "reserved": 0, "used": 0, "quarantined": 0}
 
     # PUT cards writes a deduplicated pool and returns current stats.
     saved_cards = client.put(
@@ -389,6 +388,7 @@ def main() -> None:
         "available": 0,
         "reserved": 0,
         "used": 2,
+        "quarantined": 0,
     }
     stored_codes = read_codes(user_id)
     assert len(stored_codes) == 2
@@ -418,7 +418,7 @@ def main() -> None:
     assert appended_codes["ABC123"]["used"] is True
     assert appended_codes["GHI789"]["used"] is False
 
-    # Creating a new empty pool is allowed and preserves existing inventory.
+    # The legacy PUT updates only the default pool; new pools use POST.
     empty_pool = client.put("/api/bot/cards", json={"name": "新卡池", "note": "尚未导入", "codes": []})
     assert empty_pool.status_code == 200, empty_pool.text
     assert empty_pool.json()["pool"]["total"] == 3

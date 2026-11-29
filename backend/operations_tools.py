@@ -934,7 +934,9 @@ class OperationsTools:
                 if original is None or original["delivery"] != delivery:
                     raise OperationsToolError("clarification_required", message="启停请求只适用于商品已有的发货配置")
                 changed_source = bool(resource and ((delivery == "material" and resource.get("material") != original.get("payload", original.get("material")))
-                                      or (delivery == "pan" and set(resource["tags"]) != set(original.get("resource_match", [])))))
+                                      or (delivery == "pan" and set(resource["tags"]) != set(original.get("resource_match", [])))
+                                      or (delivery == "redeem" and (resource.get("pool_id", "redeem") != original.get("pool_id", "redeem")
+                                          or (resource.get("kind") == "template" and (resource.get("message") or "") != (original.get("payload") or ""))))))
                 if "material" in arguments or arguments.get("replace_existing") or changed_source:
                     raise OperationsToolError("tool_not_allowed", 403, "启停请求不允许更换原资料或发货类型")
             material = arguments.get("material")

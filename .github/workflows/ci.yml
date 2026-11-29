@@ -3,6 +3,7 @@ name: validate
 on:
   push:
     branches: [main]
+  workflow_dispatch:
   pull_request:
   workflow_call:
 

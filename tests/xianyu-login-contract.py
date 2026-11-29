@@ -89,7 +89,21 @@ class FakeSession:
         assert kwargs["timeout"] <= 15
         assert kwargs["stream"] is True
         self.calls.append((method, url, kwargs))
+        if url == xianyu_login.MINI_LOGIN_URL:
+            assert method == "GET"
+            assert kwargs["params"]["notKeepLogin"] == "false"
+            html = "<script>window.viewData = " + json.dumps({"loginFormData": {
+                "appName": "xianyu", "appEntrance": "web", "fromSite": 77,
+                "mainPage": False, "isMobile": False, "lang": "zh_CN", "bizParams": "",
+                "_csrf_token": "contract-csrf-token", "hsiz": "contract-login-context", "umidToken": "",
+            }}) + ";</script>"
+            response = Response(url, {})
+            response.content = html.encode()
+            response.headers["Content-Length"] = str(len(response.content))
+            return response
         if url == xianyu_login.GENERATE_URL:
+            assert kwargs["params"]["_csrf_token"] == "contract-csrf-token"
+            assert kwargs["params"]["hsiz"] == "contract-login-context"
             return Response(
                 url,
                 {
@@ -109,6 +123,8 @@ class FakeSession:
             assert method == "POST"
             assert kwargs["data"]["t"] == "1700000000000"
             assert kwargs["data"]["ck"] == "query-check-contract-1234567890"
+            assert kwargs["data"]["_csrf_token"] == "contract-csrf-token"
+            assert kwargs["data"]["hsiz"] == "contract-login-context"
             if self.blocker:
                 self.blocker.wait(timeout=2)
             status = self.query.pop(0) if self.query else "NEW"
@@ -187,6 +203,8 @@ def main():
     assert scanned["status"] == "scanned"
     assert "cookie" not in repr(scanned).lower()
     confirmed = logins.poll(10, login_id)
+    assert confirmed["status"] == "keep_login"
+    confirmed = logins.confirm_keep_login(10, login_id, False)
     assert confirmed["status"] == "confirmed"
     assert set(confirmed) == {"login_id", "status", "expires_in"}
     header = logins.begin_consume(10, login_id)
@@ -220,7 +238,8 @@ def main():
     cookie_confirmed_session = CookieConfirmedSession()
     cookie_confirmed = manager(clock, [cookie_confirmed_session], cooldown=0)
     cookie_confirmed_id = cookie_confirmed.start(11)["login_id"]
-    assert cookie_confirmed.poll(11, cookie_confirmed_id)["status"] == "confirmed"
+    assert cookie_confirmed.poll(11, cookie_confirmed_id)["status"] == "keep_login"
+    cookie_confirmed.confirm_keep_login(11, cookie_confirmed_id, False)
     assert "unb=654321" in cookie_confirmed.begin_consume(11, cookie_confirmed_id)
     cookie_confirmed.finish_consume(11, cookie_confirmed_id, True)
 
@@ -253,7 +272,7 @@ def main():
         target=lambda: outcome.append(concurrent.poll(30, concurrent_id)), daemon=True
     )
     thread.start()
-    while len(blocked_session.calls) < 2:
+    while len(blocked_session.calls) < 3:
         pass
     expect_code("login_busy", lambda: concurrent.poll(30, concurrent_id))
     gate.set()
@@ -280,7 +299,7 @@ def main():
     )
     shared_thread.start()
     deadline = time.time() + 1
-    while len(first_shared.calls) < 2 and time.time() < deadline:
+    while len(first_shared.calls) < 3 and time.time() < deadline:
         time.sleep(0.001)
     expect_code("login_busy", lambda: shared.poll(32, second_shared_id))
     shared_blocker.set()

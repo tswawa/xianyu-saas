@@ -90,7 +90,7 @@ def check_worker_login_transition(first, clock, make_manager):
         account = first.ensure_default_shop_account(uid)
         account_id = account["id"]
         bot_manager.ensure_dir(uid, initialize=True)
-        old_cookie = "unb=777777; _m_h5_tk=old_offline; cookie2=old"
+        old_cookie = "unb=123456; _m_h5_tk=old_offline; cookie2=old"
         _, old_values = shop_sync.parse_cookie_header(old_cookie)
         old_snapshot = {
             "version": 1, "account_ref": shop_sync.account_ref(old_values),
@@ -239,9 +239,9 @@ def main():
     connect_key = f"shop-connect:{uid}:{account['id']}"
     sessions, managers, requests = [], [], []
     events = []
-    old_cookie = "unb=777777; _m_h5_tk=old_offline; cookie2=old"
+    old_cookie = "unb=123456; _m_h5_tk=old_offline; cookie2=old"
     app.write_secret(uid, "cookies.txt", old_cookie, "default")
-    app.write_secret(uid, "cookies.txt", old_cookie, "other")
+    app.write_secret(uid, "cookies.txt", "unb=888888; _m_h5_tk=other_offline; cookie2=other", "other")
 
     def make_manager(coord=coordinator, cooldown_seconds=None):
         holder = {}
@@ -255,6 +255,11 @@ def main():
 
         def factory():
             session = Session(["CONFIRMED"])
+            session.cookies.values.extend([
+                fixtures.cookie("havana_lgc2_77", "offline-long"),
+                fixtures.cookie("_hvn_lgc_", "offline-long"),
+                fixtures.cookie("havana_lgc_exp", str(int((clock.value + 30 * 86400) * 1000))),
+            ])
             sessions.append(session)
             return session
 
@@ -348,7 +353,8 @@ def main():
             assert b"<svg" in manager.qr_svg(uid, early_id)
             manager.cancel(uid, early_id)
             assert first.get_control_lease(sync_key)["cooldown_until"] == 2_000_000_060
-            expect_sync("sync_cooldown", lambda: coordinator.acquire(uid, "default", "background-check", 150), 55)
+            remaining_sync_cooldown = math.ceil(first.get_control_lease(sync_key)["cooldown_until"] - clock())
+            expect_sync("sync_cooldown", lambda: coordinator.acquire(uid, "default", "background-check", 150), remaining_sync_cooldown)
 
             # The remaining lease/concurrency cases isolate their own deadlines.
             manager = make_manager(cooldown_seconds=0)

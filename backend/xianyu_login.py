@@ -14,6 +14,7 @@ import math
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -23,12 +24,17 @@ from urllib.parse import urlsplit
 
 from account_storage import DEFAULT_ACCOUNT_ID, normalize_account_key
 from shop_sync import ShopSyncError
+from login_credentials import export_snapshot
+from xianyu_login_flow import keep_login_token, login_form_data, response_summary
 
 
 PASSPORT_HOST = "passport.goofish.com"
+MINI_LOGIN_URL = "https://passport.goofish.com/mini_login.htm"
 GENERATE_URL = "https://passport.goofish.com/newlogin/qrcode/generate.do"
 QUERY_URL = "https://passport.goofish.com/newlogin/qrcode/query.do"
 LOGIN_URL = "https://passport.goofish.com/login_token/login.do"
+SET_LOGIN_SETTINGS_URL = "https://passport.goofish.com/ac/account/setLoginSettings.do"
+QUERY_LOGIN_SETTINGS_URL = "https://passport.goofish.com/ac/account/queryLoginSettings.do"
 MTOP_URL = (
     "https://h5api.m.goofish.com/h5/"
     "mtop.taobao.idlemessage.pc.loginuser.get/1.0/"
@@ -83,6 +89,8 @@ ERROR_MESSAGES = {
     "login_confirm_failed": "扫码确认成功，但闲鱼登录确认失败，请刷新二维码重试。",
     "mtop_context_failed": "扫码确认成功，但登录上下文初始化失败，请刷新二维码重试。",
     "qr_cookie_incomplete": "扫码确认成功，但登录信息不完整，请刷新二维码重试。",
+    "login_verification_required": "闲鱼要求额外验证，已暂停此次扫码。",
+    "keep_login_failed": "闲鱼未确认保存登录信息，本次未开启长期登录。",
     "platform_error": "闲鱼登录暂时不可用，请稍后再试。",
     "network_error": "暂时无法连接闲鱼，请稍后再试。",
 }
@@ -113,7 +121,13 @@ class _Login:
     query_token: str = field(default="", repr=False)
     query_ck: str = field(default="", repr=False)
     login_token: str = field(default="", repr=False)
+    keep_login_mode: str = ""
+    keep_login_failed: bool = False
+    verification_png: bytes = field(default=b"", repr=False)
     cookie_header: str = field(default="", repr=False)
+    cookie_snapshot: str = field(default="", repr=False)
+    login_form: dict = field(default_factory=dict, repr=False)
+    last_response_summary: str = field(default="", repr=False)
     in_flight: bool = False
     error_code: str = ""
     consumed: bool = False
@@ -174,7 +188,7 @@ def _safe_login_id(value) -> str:
     return value
 
 
-def _response_json(response, expected_url: str) -> dict:
+def _response_json(response, expected_url: str, *, allow_html=False) -> dict:
     try:
         status_code = int(response.status_code)
         headers = response.headers
@@ -211,7 +225,7 @@ def _response_json(response, expected_url: str) -> dict:
             if len(raw_content) + len(chunk) > MAX_RESPONSE_BYTES:
                 raise XianyuLoginError("platform_error")
             raw_content.extend(chunk)
-        payload = json.loads(bytes(raw_content).decode("utf-8"))
+        payload = {"html": bytes(raw_content).decode("utf-8")} if allow_html else json.loads(bytes(raw_content).decode("utf-8"))
     except XianyuLoginError:
         raise
     except Exception:
@@ -414,6 +428,9 @@ class XianyuLoginManager:
         item.query_ck = ""
         item.login_token = ""
         item.cookie_header = ""
+        item.cookie_snapshot = ""
+        item.verification_png = b""
+        item.login_form.clear()
         XianyuLoginManager._close_session(item)
         if item.connection_lease is not None and not item.lease_released:
             try:
@@ -485,6 +502,8 @@ class XianyuLoginManager:
             "status": item.status,
             "expires_in": max(0, int(math.ceil(item.expires_at - now))),
         }
+        if item.status == "keep_login":
+            payload["message"] = "是否保持登录？"
         if item.status == "error":
             code = item.error_code if item.error_code in ERROR_MESSAGES else "platform_error"
             payload.update({"code": code, "message": ERROR_MESSAGES[code]})
@@ -497,7 +516,7 @@ class XianyuLoginManager:
             except Exception:
                 raise XianyuLoginError("login_expired") from None
 
-    def _call_json(self, item: _Login, method: str, url: str, **kwargs) -> dict:
+    def _call_json(self, item: _Login, method: str, url: str, *, _html_response=False, **kwargs) -> dict:
         with self._lock:
             now = float(self._clock())
             if self._items.get(item.login_id) is not item or now >= item.expires_at:
@@ -520,7 +539,7 @@ class XianyuLoginManager:
                     raise XianyuLoginError("login_expired")
                 self._renew(item, max(1, item.expires_at - now) + self._timeout + 10)
             response = item.session.request(method, url, **kwargs)
-            return _response_json(response, url)
+            return _response_json(response, url, allow_html=_html_response)
         except (XianyuLoginError, ShopSyncError):
             raise
         except Exception:
@@ -569,9 +588,18 @@ class XianyuLoginManager:
             self._last_start[scope] = now
 
         try:
+            page = self._call_json(
+                item, "GET", MINI_LOGIN_URL, _html_response=True,
+                params={
+                    "appName": "xianyu", "appEntrance": "web", "isMobile": "false",
+                    "lang": "zh_CN", "notKeepLogin": "false", "notLoadSsoView": "false",
+                    "qrCodeFirst": "false", "styleType": "vertical",
+                },
+            )
+            item.login_form = login_form_data(page["html"])
+            parameters = dict(item.login_form)
             payload = self._call_json(
-                item, "GET", GENERATE_URL,
-                params={"appName": "xianyu", "appEntrance": "web", "fromSite": "77"},
+                item, "GET", GENERATE_URL, params=parameters,
             )
             data = _content_data(payload)
             qr_url = _qr_url(data.get("codeContent"))
@@ -618,7 +646,7 @@ class XianyuLoginManager:
                 raise XianyuLoginError("platform_error")
             return bytes(item.qr_svg)
 
-    def _confirm(self, item: _Login, login_token: str) -> str:
+    def _confirm(self, item: _Login, login_token: str, keep_login: bool = True) -> str:
         if login_token:
             try:
                 payload = self._call_json(
@@ -632,7 +660,7 @@ class XianyuLoginManager:
                         "subFlow": "DIALOG_CHECK_LOGIN_RPC",
                         "nextCode": "0018",
                         "bizScene": "qrcode",
-                        "confirm": "true",
+                        "confirm": "true" if keep_login else "false",
                     },
                     data={"deviceId": ""},
                     headers={
@@ -641,7 +669,13 @@ class XianyuLoginManager:
                         "Referer": "https://passport.goofish.com/mini_login.htm",
                     },
                 )
-                _content_data(payload)
+                confirmation = _content_data(payload)
+                if item.status == "keep_login" and (
+                    confirmation.get("processFinished") is not True
+                    or type(confirmation.get("resultCode")) is not int
+                    or confirmation["resultCode"] != 100
+                ):
+                    raise XianyuLoginError("login_confirm_failed")
             except XianyuLoginError as error:
                 if error.code in {"login_busy", "network_error"}:
                     raise
@@ -675,18 +709,128 @@ class XianyuLoginManager:
                 raise
             raise XianyuLoginError("mtop_context_failed") from None
         try:
-            return _cookie_header(item.session, time.time())
+            header = _cookie_header(item.session, time.time())
+            item.cookie_snapshot = export_snapshot(item.session.cookies, header)
+            return header
         except XianyuLoginError:
             raise XianyuLoginError("qr_cookie_incomplete") from None
+
+    @staticmethod
+    def _has_long_login(item):
+        values = {cookie.name: cookie.value for cookie in item.session.cookies
+                  if _cookie_applies(cookie, PASSPORT_HOST, "/", time.time())}
+        try:
+            expiry = float(values.get("havana_lgc_exp", "0")) / 1000
+        except (ValueError, TypeError, OverflowError):
+            return False
+        return bool(expiry > time.time() and values.get("havana_lgc2_77") and values.get("_hvn_lgc_"))
+
+    def _save_keep_login_settings(self, item):
+        params = {"fromSite": "77", "appName": "xianyu", "bizEntrance": "web"}
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://www.goofish.com",
+                   "Referer": "https://www.goofish.com/"}
+        # The live native flow returned false before SET and true after it.
+        # Querying first is not a reliable permission check for this operation.
+        result = self._call_json(item, "POST", SET_LOGIN_SETTINGS_URL,
+                                 params=params, data={"status": "0"}, headers=headers)
+        body = result.get("data") if isinstance(result.get("data"), dict) else result
+        if body.get("success") is not True:
+            raise XianyuLoginError("keep_login_failed")
+        checked = self._call_json(item, "POST", QUERY_LOGIN_SETTINGS_URL,
+                                  params=params, data={}, headers=headers)
+        body = checked.get("data") if isinstance(checked.get("data"), dict) else checked
+        settings = body.get("returnValue")
+        if (body.get("success") is not True or not isinstance(settings, dict)
+                or settings.get("hasLongTokenLogin") is not True or not self._has_long_login(item)):
+            raise XianyuLoginError("keep_login_failed")
+        header = _cookie_header(item.session, time.time())
+        item.cookie_snapshot = export_snapshot(item.session.cookies, header)
+        return header
+
+    def _publish_confirmed(self, item, header, now):
+        self._renew(item, self._confirmed_ttl + self._timeout + 10)
+        item.status = "confirmed"
+        item.cookie_header = header
+        item.expires_at = now + self._confirmed_ttl
+        item.query_token = ""
+        item.query_ck = ""
+        item.login_token = ""
+        item.qr_url = ""
+        item.qr_svg = b""
+        self._close_session(item)
+        item.login_form.clear()
+
+    def confirm_keep_login(self, user_id, login_id, enabled, account_key=DEFAULT_ACCOUNT_ID):
+        if type(enabled) is not bool:
+            raise XianyuLoginError("invalid_request")
+        item, _now = self._get(user_id, login_id, account_key)
+        with self._lock:
+            if item.status == "expired":
+                raise XianyuLoginError("login_expired")
+            if item.status == "confirmed":
+                return self._public(item, float(self._clock()))
+            if item.in_flight:
+                raise XianyuLoginError("login_busy")
+            if item.status != "keep_login" or (item.keep_login_mode != "settings" and not item.login_token):
+                raise XianyuLoginError("login_not_confirmed")
+            if item.keep_login_mode == "settings" and enabled and item.keep_login_failed:
+                raise XianyuLoginError("keep_login_failed")
+            item.in_flight = True
+            token = item.login_token
+        try:
+            if item.keep_login_mode == "settings":
+                if enabled:
+                    header = self._save_keep_login_settings(item)
+                else:
+                    header = _cookie_header(item.session, time.time())
+                    item.cookie_snapshot = export_snapshot(item.session.cookies, header)
+            else:
+                header = self._confirm(item, token, keep_login=enabled)
+        except (XianyuLoginError, ShopSyncError) as error:
+            with self._lock:
+                item.in_flight = False
+                if (item.keep_login_mode == "settings" and isinstance(error, XianyuLoginError)
+                        and error.code == "keep_login_failed"):
+                    item.keep_login_failed = True
+                else:
+                    self._expire(item, float(self._clock()))
+            raise
+        with self._lock:
+            item.in_flight = False
+            now = float(self._clock())
+            if self._items.get(item.login_id) is not item or now >= item.expires_at:
+                self._expire(item, now)
+                raise XianyuLoginError("login_expired")
+            self._publish_confirmed(item, header, now)
+            return self._public(item, now)
+
+    def verification_image(self, user_id, login_id, account_key=DEFAULT_ACCOUNT_ID):
+        item, _now = self._get(user_id, login_id, account_key)
+        with self._lock:
+            if item.status == "expired":
+                raise XianyuLoginError("login_expired")
+            if item.status != "verification" or not item.verification_png:
+                raise XianyuLoginError("login_not_confirmed")
+            return bytes(item.verification_png)
+
+    def credential_snapshot(self, user_id, login_id, account_key=DEFAULT_ACCOUNT_ID):
+        item, _now = self._get(user_id, login_id, account_key)
+        with self._lock:
+            if item.status != "confirmed" or not item.consuming:
+                raise XianyuLoginError("login_not_confirmed")
+            return item.cookie_snapshot
 
     def poll(self, user_id, login_id, account_key=DEFAULT_ACCOUNT_ID) -> dict:
         item, now = self._get(user_id, login_id, account_key)
         with self._lock:
-            if item.status in {"confirmed", "expired", "error"}:
+            if item.status in {"confirmed", "expired", "error", "keep_login"}:
                 return self._public(item, now)
             if item.in_flight:
                 raise XianyuLoginError("login_busy")
-            if item.last_poll_at and now - item.last_poll_at < self._poll_interval:
+            interval = self._poll_interval
+            if item.status in {"scanned", "verification"} and interval > 0:
+                interval = max(5.0, interval)
+            if item.last_poll_at and now - item.last_poll_at < interval:
                 return self._public(item, now)
             item.in_flight = True
             item.last_poll_at = now
@@ -703,17 +847,26 @@ class XianyuLoginManager:
                 payload = self._call_json(
                     item, "POST", QUERY_URL,
                     params={"appName": "xianyu", "fromSite": "77"},
-                    data={"appName": "xianyu", "fromSite": "77", "appEntrance": "web",
-                          "t": query_token, "ck": query_ck},
+                    data={
+                        **item.login_form, "appName": "xianyu", "fromSite": "77", "appEntrance": "web",
+                        "t": query_token, "ck": query_ck, "isIframe": "true", "defaultView": "sms",
+                        "documentReferer": "https://www.goofish.com/",
+                    },
                     headers={
                         "Content-Type": "application/x-www-form-urlencoded",
                         "Origin": "https://passport.goofish.com",
                         "Referer": "https://passport.goofish.com/mini_login.htm",
                     },
                 )
+                summary = json.dumps(response_summary(payload, item.session.cookies), sort_keys=True)
+                if summary != item.last_response_summary:
+                    item.last_response_summary = summary
+                    print("[qr-auth-stage] " + summary, file=sys.stderr, flush=True)
                 data = _content_data(payload)
+                if data.get("iframeRedirect") is True or data.get("isCheckCodeShowed") is True:
+                    raise XianyuLoginError("login_verification_required")
             except XianyuLoginError as error:
-                if error.code in {"login_busy", "network_error", "login_expired"}:
+                if error.code in {"login_busy", "network_error", "login_expired", "login_verification_required"}:
                     raise
                 raise XianyuLoginError("qr_query_failed") from None
             upstream_status = data.get("qrCodeStatus")
@@ -724,15 +877,33 @@ class XianyuLoginManager:
                 next_status = "waiting"
             elif upstream_status in {"SCANED", "SCANNED"}:
                 next_status = "scanned"
+            elif upstream_status == "VERIFICATION":
+                reader = getattr(item.session, "verification_image", None)
+                if not callable(reader):
+                    raise XianyuLoginError("login_verification_required")
+                image = reader()
+                if not isinstance(image, bytes) or not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) > 512 * 1024:
+                    raise XianyuLoginError("platform_error")
+                item.verification_png = image
+                next_status = "verification"
             elif upstream_status in {"EXPIRED", "CANCELED"}:
                 next_status = "expired"
             elif upstream_status == "CONFIRMED":
                 try:
-                    login_token = _login_token(data)
-                except XianyuLoginError:
+                    pending_token = keep_login_token(data)
+                    login_token = pending_token or _login_token(data)
+                except (ValueError, XianyuLoginError):
                     raise XianyuLoginError("login_confirm_failed") from None
-                cookie_header = self._confirm(item, login_token)
-                next_status = "confirmed"
+                if pending_token:
+                    item.keep_login_mode = "dialog"
+                    next_status = "keep_login"
+                else:
+                    cookie_header = self._confirm(item, login_token)
+                    if self._has_long_login(item):
+                        next_status = "confirmed"
+                    else:
+                        item.keep_login_mode = "settings"
+                        next_status = "keep_login"
             else:
                 raise XianyuLoginError("qr_query_failed")
         except ShopSyncError as exc:
@@ -753,7 +924,7 @@ class XianyuLoginManager:
                 self._expire(item, current_now)
                 return self._public(item, current_now)
             item.in_flight = False
-            item.login_token = ""
+            item.login_token = login_token if next_status == "keep_login" else ""
             if temporary_error is not None:
                 raise temporary_error
             if error_code in {"login_busy", "network_error"}:
@@ -768,21 +939,26 @@ class XianyuLoginManager:
                     self._by_user.pop(scope, None)
                 self._cleanup(item)
                 return payload
+            previous_status = item.status
             item.status = next_status
             item.error_code = ""
-            if next_status == "confirmed":
+            if next_status == "verification" and previous_status != "verification":
+                self._renew(item, 600 + self._timeout + 10)
+                item.expires_at = current_now + 600
+            if next_status in {"confirmed", "keep_login"}:
                 try:
-                    self._renew(item, self._confirmed_ttl + self._timeout + 10)
+                    if next_status == "confirmed":
+                        self._publish_confirmed(item, cookie_header, current_now)
+                    else:
+                        self._renew(item, self._confirmed_ttl + self._timeout + 10)
+                        item.expires_at = current_now + self._confirmed_ttl
+                        item.qr_url = ""
+                        item.qr_svg = b""
+                        item.query_token = ""
+                        item.query_ck = ""
                 except XianyuLoginError:
                     self._expire(item, current_now)
                     raise
-                item.cookie_header = cookie_header
-                item.expires_at = current_now + self._confirmed_ttl
-                item.query_token = ""
-                item.query_ck = ""
-                item.qr_url = ""
-                item.qr_svg = b""
-                self._close_session(item)
             return self._public(item, current_now)
 
     def begin_consume(self, user_id, login_id, account_key=DEFAULT_ACCOUNT_ID) -> str:

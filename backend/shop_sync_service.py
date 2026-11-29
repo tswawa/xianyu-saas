@@ -8,12 +8,14 @@ recovery threads.
 
 from __future__ import annotations
 
-import json
 import os
+import re
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
 
+from login_credentials import latest_cookie_header
 from shop_sync import (
     PERSISTED_SYNC_CODES,
     SYNC_COOLDOWN_SECONDS,
@@ -39,6 +41,66 @@ class ShopSyncPersistenceError(RuntimeError):
 
     def __init__(self, message="店铺验证成功，但保存结果失败，请稍后重试"):
         super().__init__(message)
+
+
+class ShopIdentityError(ShopSyncError):
+    """An authenticated identity cannot replace another shop's private state."""
+
+    def __init__(self, code="shop_identity_mismatch", target_account_key=None):
+        messages = {
+            "shop_identity_mismatch": "扫码账号与当前店铺不同，原资料未改动。请接入对应店铺或另存为新店铺。",
+            "shop_already_connected": "这个闲鱼号已有保存的店铺，请接入已有店铺，避免重复绑定。",
+            "shop_identity_unconfirmed": "店铺身份记录不一致，本次未覆盖资料，请先核对店铺。",
+        }
+        self.target_account_key = target_account_key
+        super().__init__(code, messages[code])
+
+
+def saved_shop_identity(db, read_secret, load_verified_snapshot, user_id, account):
+    """Keep the durable binding authoritative even after credentials are cleared."""
+    row = db.get_shop_account(user_id, account_id=int(account["id"]))
+    if row is None or not row["enabled"]:
+        raise ShopSyncPersistenceError("店铺已停用，本次结果未保存")
+    refs = []
+    raw = dict(row).get("account_ref")
+    saved = load_verified_snapshot(user_id, str(row["account_key"]))
+    for value in [raw, saved.get("account_ref") if saved else None]:
+        if value:
+            if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{16}", value):
+                raise ShopIdentityError("shop_identity_unconfirmed")
+            refs.append(value)
+    header = read_secret(user_id, "cookies.txt", str(row["account_key"]))
+    if header:
+        try:
+            _, cookies = parse_cookie_header(header)
+            refs.append(account_ref(cookies))
+        except ShopSyncError:
+            if not refs:
+                raise ShopIdentityError("shop_identity_unconfirmed") from None
+    if len(set(refs)) > 1:
+        raise ShopIdentityError("shop_identity_unconfirmed")
+    return refs[0] if refs else ""
+
+
+def check_shop_identity(db, read_secret, load_verified_snapshot, user_id, account, candidate_ref):
+    bound = saved_shop_identity(db, read_secret, load_verified_snapshot, user_id, account)
+    target = None
+    for row in db.list_shop_accounts(user_id):
+        if int(row["id"]) == int(account["id"]):
+            continue
+        other_ref = dict(row).get("account_ref")
+        if not other_ref:
+            try:
+                other_ref = saved_shop_identity(db, read_secret, load_verified_snapshot, user_id, row)
+            except ShopIdentityError:
+                continue
+        if other_ref == candidate_ref:
+            target = str(row["account_key"])
+            break
+    if bound and bound != candidate_ref:
+        raise ShopIdentityError(target_account_key=target)
+    if target is not None:
+        raise ShopIdentityError("shop_already_connected", target)
 
 
 def control_lease_error(db, key, result) -> ShopSyncError:
@@ -131,15 +193,28 @@ def run_shop_sync_inner(*, connection_lease=None, **kwargs) -> dict:
         user_id, str(account["account_key"]),
         f"sync:{os.getpid()}:{threading.get_ident()}:{time.time_ns()}", SYNC_MAX_SECONDS + 120,
     )
+    identity_key = ""
     try:
         if (lease["user_id"] != int(user_id) or lease["account_id"] != int(account["id"])
                 or lease["generation"] != int(account["generation"] or 0)):
             raise ShopSyncPersistenceError("店铺账号已变更，请重新扫码")
-        coordinator.renew(lease, SYNC_MAX_SECONDS + 120)
-        return _run_shop_sync_owned(
-            **kwargs, ensure_connection=lambda: coordinator.renew(lease, SYNC_MAX_SECONDS + 120),
-        )
+        _, candidate = parse_cookie_header(kwargs["cookie_header"])
+        identity_key = f"shop-identity:{int(user_id)}:{account_ref(candidate)}"
+        result = db.acquire_control_lease(identity_key, lease["owner"],
+            lease_seconds=SYNC_MAX_SECONDS + 120, cooldown_seconds=0)
+        if result != "acquired":
+            raise control_lease_error(db, identity_key, result)
+
+        def ensure_owned():
+            coordinator.renew(lease, SYNC_MAX_SECONDS + 120)
+            if not db.renew_control_lease(identity_key, lease["owner"], SYNC_MAX_SECONDS + 120):
+                raise ShopSyncPersistenceError("店铺身份保存租约已失效，本次未保存")
+
+        ensure_owned()
+        return _run_shop_sync_owned(**kwargs, ensure_connection=ensure_owned)
     finally:
+        if identity_key:
+            db.release_control_lease(identity_key, lease["owner"])
         if owned_here:
             coordinator.release(lease)
 
@@ -160,6 +235,8 @@ def _run_shop_sync_owned(
     lease_owner_prefix: str = "sync",
     before_replace_persist: Callable | None = None,
     ensure_connection: Callable = lambda: None,
+    credential_snapshot: str | None = None,
+    authorization_observer: Callable | None = None,
 ) -> dict:
     """Verify a Cookie and atomically persist the account snapshot.
 
@@ -201,19 +278,8 @@ def _run_shop_sync_owned(
     ensure_account_current()
     previous_cookie = read_secret(user_id, "cookies.txt", account_key) if replace_cookie else ""
     previous_snapshot = load_verified_snapshot(user_id, account_key) if replace_cookie else None
-    previous_products_config = (
-        read_secret(user_id, "products_config.json", account_key) if replace_cookie else ""
-    )
-    previous_account_ref = str(previous_snapshot.get("account_ref") or "") if previous_snapshot else ""
-    if not previous_account_ref and previous_cookie:
-        try:
-            _, previous_cookies = parse_cookie_header(previous_cookie)
-            previous_account_ref = account_ref(previous_cookies)
-        except ShopSyncError:
-            # A malformed old Cookie is still evidence that a prior mapping
-            # must not survive a new verified account.
-            previous_account_ref = "invalid"
-
+    previous_credentials = read_secret(user_id, "passport_cookies.lwp", account_key) if replace_cookie else ""
+    previous_short = read_secret(user_id, "mtop_cookies.json", account_key) if replace_cookie else ""
     attempted_account_ref = ""
     sync_lease_owner = ""
     sync_lease_key = ""
@@ -224,11 +290,9 @@ def _run_shop_sync_owned(
             saved, _ = parse_cookie_header(read_secret(user_id, "cookies.txt", account_key))
             if saved != normalized:
                 raise ShopSyncPersistenceError("店铺登录信息已更新，请重新检测")
-        try:
-            _, attempted_cookies = parse_cookie_header(normalized)
-            attempted_account_ref = account_ref(attempted_cookies)
-        except ShopSyncError:
-            pass
+        _, attempted_cookies = parse_cookie_header(normalized)
+        attempted_account_ref = account_ref(attempted_cookies)
+        check_shop_identity(db, read_secret, load_verified_snapshot, user_id, account, attempted_account_ref)
 
         check_sync_circuit()
         sync_lease_key = f"shop-sync:{int(user_id)}:{int(account['id'])}"
@@ -276,8 +340,18 @@ def _run_shop_sync_owned(
             reserve_sync_func(user_id)
         else:
             reserve_sync_func(user_id, account_key)
-        snapshot = sync_func(normalized)
+        request_header = normalized
+        if not replace_cookie:
+            request_header = latest_cookie_header(
+                read_secret(user_id, "passport_cookies.lwp", account_key), normalized,
+            )
+            if not request_header:
+                raise ShopSyncError("cookie_expired", "登录已过期，请重新扫码")
+        snapshot = sync_func(request_header)
         ensure_account_current()
+        if snapshot.get("account_ref") != attempted_account_ref:
+            raise ShopIdentityError("shop_identity_unconfirmed")
+        check_shop_identity(db, read_secret, load_verified_snapshot, user_id, account, attempted_account_ref)
     except ShopSyncError as error:
         # A failed replacement must not make a still-valid previous account
         # look broken. Checks against a saved Cookie do persist a blocking
@@ -289,7 +363,7 @@ def _run_shop_sync_owned(
                     user_id,
                     error.code,
                     str(error),
-                    account_ref_value=attempted_account_ref or previous_account_ref,
+                    account_ref_value=attempted_account_ref,
                     account_key=account_key,
                 )
             except (OSError, ShopSyncPersistenceError):
@@ -302,22 +376,18 @@ def _run_shop_sync_owned(
         if sync_lease_key and sync_lease_owner:
             db.release_control_lease(sync_lease_key, sync_lease_owner)
 
-    account_changed = bool(previous_account_ref and previous_account_ref != snapshot.get("account_ref"))
     try:
         ensure_account_current()
+        check_shop_identity(db, read_secret, load_verified_snapshot, user_id, account, attempted_account_ref)
         if replace_cookie and before_replace_persist is not None:
-            # Keep the existing worker serving while the candidate login is
-            # validated. Only pause it after platform verification succeeds,
-            # immediately before the durable Cookie swap.
             before_replace_persist()
             ensure_account_current()
-        if account_changed:
-            # Never carry delivery mappings from a different seller account.
-            ensure_account_current()
-            write_secret(user_id, "products_config.json", json.dumps({"types": []}), account_key)
+            check_shop_identity(db, read_secret, load_verified_snapshot, user_id, account, attempted_account_ref)
         if replace_cookie:
             ensure_account_current()
             write_secret(user_id, "cookies.txt", normalized, account_key)
+            write_secret(user_id, "passport_cookies.lwp", credential_snapshot or "", account_key)
+            write_secret(user_id, "mtop_cookies.json", "{}", account_key)
         ensure_account_current()
         save_snapshot(user_id, snapshot, account_key)
         try:
@@ -348,6 +418,8 @@ def _run_shop_sync_owned(
         if replace_cookie and still_current:
             try:
                 write_secret(user_id, "cookies.txt", previous_cookie, account_key)
+                write_secret(user_id, "passport_cookies.lwp", previous_credentials, account_key)
+                write_secret(user_id, "mtop_cookies.json", previous_short or "{}", account_key)
             except OSError:
                 pass
             if previous_snapshot is not None:
@@ -355,10 +427,12 @@ def _run_shop_sync_owned(
                     save_snapshot(user_id, previous_snapshot, account_key)
                 except (OSError, ValueError, TypeError):
                     pass
-        if account_changed and previous_products_config and still_current:
-            try:
-                write_secret(user_id, "products_config.json", previous_products_config, account_key)
-            except OSError:
-                pass
         raise ShopSyncPersistenceError() from error
+    if replace_cookie and authorization_observer is not None:
+        try:
+            authorization_observer(user_id, account, normalized, credential_snapshot or "", previous_cookie, previous_credentials)
+        except (OSError, ValueError, TypeError, ShopSyncError, sqlite3.Error):
+            # Accounting is secondary to a durable verified login. The local
+            # recorder recovers a missing checkpoint from its saved generation.
+            pass
     return snapshot

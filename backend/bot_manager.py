@@ -29,6 +29,7 @@ from account_storage import (
 )
 from automation import AutomationValidationError, normalise_settings, rules_document
 from fulfillment_config import FulfillmentConfig, FulfillmentConfigError, has_enabled_delivery
+from card_pools import CardPoolError, inventory_projection
 from platform_ai import issue_token, revoke_token
 from runtime_settings import validate_limits
 from shop_sync import (
@@ -108,6 +109,20 @@ _log_files: dict[tuple[int, str], object] = {}
 _modes: dict[tuple[int, str], str] = {}
 _generations: dict[tuple[int, str], int] = {}
 _desired_running: dict[tuple[int, str], bool] = {}
+_runtime_observer = None
+
+
+def configure_runtime_observer(observer):
+    global _runtime_observer
+    _runtime_observer = observer
+
+
+def _observe_runtime(user_id, account_key):
+    if _runtime_observer is not None:
+        try:
+            _runtime_observer(user_id, account_key)
+        except Exception:
+            pass
 _transitions: dict[tuple[int, str], "_ProcessTransition"] = {}
 _start_reservations: dict[tuple[int, str], object] = {}
 _resource_limits_provider = None
@@ -1045,7 +1060,7 @@ def _terminate_process(proc) -> tuple[bool, str]:
             return True, "already_dead"
         signal_sender = getattr(proc, "send_signal", None)
         if signal_sender is not None:
-            if not signal_sender(signal.SIGTERM):
+            if signal_sender(signal.SIGTERM) is False:
                 return False, "stop_failed"
         else:
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
@@ -1055,7 +1070,7 @@ def _terminate_process(proc) -> tuple[bool, str]:
             if not identity_matches():
                 return True, "already_dead"
             if signal_sender is not None:
-                if not signal_sender(signal.SIGKILL):
+                if signal_sender(signal.SIGKILL) is False:
                     return False, "stop_failed"
             else:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
@@ -1200,6 +1215,7 @@ def start(
 
 def stop(user_id: int, account_key: str | None = DEFAULT_ACCOUNT_ID, *, _restart_token=None) -> tuple[bool, str]:
     key = _proc_key(user_id, account_key)
+    _observe_runtime(user_id, key[1])
     created_transition = False
     with _lock:
         if _restart_token is None:
@@ -1395,12 +1411,10 @@ def status(
     codes_total = 0
     codes_available = 0
     try:
-        codes = json.loads(read_secret(user_id, "redeem_codes.json", account_key) or "[]")
-        if isinstance(codes, list):
-            valid_codes = [item for item in codes if isinstance(item, dict) and item.get("code")]
-            codes_total = len(valid_codes)
-            codes_available = sum(1 for item in valid_codes if not item.get("used"))
-    except (TypeError, ValueError):
+        cards = FulfillmentConfig(AccountStorage()).read_cards(user_id, _account_key(account_key))
+        _, counts = inventory_projection(cards["registry"], cards["rows"], cards["durable"])
+        codes_total, codes_available = counts["total"], counts["available"]
+    except (FulfillmentConfigError, CardPoolError, TypeError, ValueError):
         pass
 
     cookie_value = read_secret(user_id, "cookies.txt", account_key)
@@ -1570,6 +1584,7 @@ def _transition_snapshot_inner(
     key = (user_id, account_key)
     if target_mode is not None and not _worker_automation_enabled(user_id, account_key):
         return None
+    _observe_runtime(user_id, account_key)
     with _lock:
         if (
             _procs.get(key) is not proc

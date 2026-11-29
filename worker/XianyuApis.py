@@ -9,6 +9,7 @@ import threading
 import requests
 from loguru import logger
 from platform_profile import browser_headers
+from passport_renewal import PassportRenewal
 from utils.xianyu_utils import generate_sign
 
 
@@ -71,6 +72,9 @@ class XianyuApis:
 
         self.url = 'https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.login.token/1.0/'
         self.session = requests.Session()
+        self._scoped_cookies = False
+        self._cookie_persist = None
+        self._passport_renewal = None
         self._session_lock = threading.RLock()
         self.request_timeout = request_timeout
         self._sleep = sleep_func or time.sleep
@@ -81,6 +85,44 @@ class XianyuApis:
         self.token_backoff = tuple(token_backoff)
         self.request_backoff = tuple(request_backoff)
         self.session.headers.update(browser_headers())
+
+    def restore_login_cookies(self, jar, storage):
+        with self._session_lock:
+            restored = requests.cookies.RequestsCookieJar()
+            for cookie in jar:
+                restored.set_cookie(cookie)
+            self.session.cookies = restored
+            self._scoped_cookies = True
+            self._cookie_persist = storage.persist_session_cookies
+            self._passport_renewal = PassportRenewal(storage)
+
+    def cookie_value_for_url(self, name, url, *, visible=False):
+        request = requests.Request("GET", url).prepare()
+        jar = self.session.cookies
+        if visible:
+            filtered = requests.cookies.RequestsCookieJar()
+            for cookie in jar:
+                if not cookie.has_nonstandard_attr("HttpOnly") and not cookie.has_nonstandard_attr("httponly"):
+                    filtered.set_cookie(cookie)
+            jar = filtered
+        header = requests.cookies.get_cookie_header(jar, request) or ""
+        for part in header.split(";"):
+            key, separator, value = part.strip().partition("=")
+            if separator and key == name:
+                return value
+        return ""
+
+    def _renew_login(self, recovery=False):
+        if self._passport_renewal is None:
+            return False
+        result = self._passport_renewal.attempt(self, recovery=recovery)
+        if result not in {"no_long_login", "cooldown"}:
+            logger.info("登录续签结果 result={}", result)
+        if result in {"risk_control", "verification_required"}:
+            raise XianyuAuthenticationError(result)
+        if result == "account_restricted":
+            raise XianyuApiError(result)
+        return result == "renewed"
 
     def _wait_before_retry(self, attempt, total_attempts, schedule):
         """仅在还有预算时退避；sleep 可由测试注入。"""
@@ -257,6 +299,8 @@ class XianyuApis:
         cookie over the domainless baseline. The survivor is stored without a
         domain, like the baseline, so every platform host still receives it.
         """
+        if self._scoped_cookies:
+            return
         jar = getattr(self.session, "cookies", None)
         if not isinstance(jar, http.cookiejar.CookieJar):
             return
@@ -278,8 +322,10 @@ class XianyuApis:
                 jar.clear(cookie.domain, cookie.path, cookie.name)
             jar.set_cookie(requests.cookies.create_cookie(name, keep.value))
 
-    def _cookie_value(self, name):
+    def _cookie_value(self, name, url=None):
         with self._session_lock:
+            if self._scoped_cookies:
+                return self.cookie_value_for_url(name, url or self.url)
             self._collapse_duplicate_cookies()
             return self.session.cookies.get(name, "") or ""
 
@@ -294,6 +340,8 @@ class XianyuApis:
                 raise XianyuApiError("network_error") from exc
             finally:
                 self._collapse_duplicate_cookies(before)
+                if self._cookie_persist is not None:
+                    self._cookie_persist(self.session.cookies)
         try:
             payload = response.json()
         except (TypeError, ValueError) as exc:
@@ -321,6 +369,14 @@ class XianyuApis:
             else:
                 response, result = self._post_json(endpoint, params=params, data=data)
             return response, result, self._cookie_value("_m_h5_tk") != previous
+
+    def _post_signed_rotating(self, endpoint, params, data, headers=None):
+        response, result, rotated = self._post_signed(endpoint, params, data, headers)
+        if rotated and self._is_token_rotation(result):
+            logger.info("签名令牌已更新，重新发送一次")
+            params = dict(params, t=str(int(time.time() * 1000)))
+            response, result, _ = self._post_signed(endpoint, params, data, headers)
+        return response, result
 
     def _signed_mtop_request(
         self,
@@ -354,14 +410,7 @@ class XianyuApis:
             if value_type:
                 params["valueType"] = value_type
             try:
-                response, result, rotated = self._post_signed(endpoint, params, data, headers)
-                if rotated and self._is_token_rotation(result):
-                    # MTOP expired the signing token and sent a fresh one with
-                    # the rejection; resending once is the protocol, not a
-                    # session failure.
-                    logger.info("签名令牌已更新，重新发送一次")
-                    params = dict(params, t=str(int(time.time() * 1000)))
-                    response, result, _ = self._post_signed(endpoint, params, data, headers)
+                response, result = self._post_signed_rotating(endpoint, params, data, headers)
             except Exception as exc:
                 last_error_code = exc.code if isinstance(exc, XianyuApiError) else "network_error"
                 logger.warning("订单核验接口请求异常 code={}", last_error_code)
@@ -374,6 +423,11 @@ class XianyuApis:
                 return result
 
             last_error_code = self._response_error_code(result, getattr(response, "status_code", None))
+            if last_error_code == "session_expired" and self._renew_login(recovery=True):
+                response, result = self._post_signed_rotating(endpoint, params, data, headers)
+                if self._is_success_response(result):
+                    return result
+                last_error_code = self._response_error_code(result, getattr(response, "status_code", None))
             if last_error_code in XianyuAuthenticationError.ALLOWED_CODES:
                 logger.error("订单核验接口请求受保护 code={}", last_error_code)
                 raise XianyuAuthenticationError(last_error_code)
@@ -476,6 +530,7 @@ class XianyuApis:
             value_type="string",
             headers=self.SELLER_ORIGIN_HEADERS,
         )
+        logger.info("店铺订单接口返回成功")
         module = {}
         if isinstance(result, dict):
             data = result.get("data")
@@ -539,6 +594,9 @@ class XianyuApis:
     def cookie_header_snapshot(self):
         """Return a thread-safe snapshot of all current in-memory cookies."""
         with self._session_lock:
+            if self._scoped_cookies:
+                request = requests.Request("GET", self.url).prepare()
+                return requests.cookies.get_cookie_header(self.session.cookies, request) or ""
             latest = {}
             for cookie in self.session.cookies:
                 name = str(cookie.name)
@@ -575,7 +633,7 @@ class XianyuApis:
                 'ltl': 'true',
                 'appName': 'xianyu',
                 'appEntrance': 'web',
-                '_csrf_token': self._cookie_value('XSRF-TOKEN'),
+                '_csrf_token': self._cookie_value('XSRF-TOKEN', url=url),
                 'umidToken': '',
                 'hsiz': self._cookie_value('cookie2'),
                 'bizParams': 'taobaoBizLoginFrom=web',
@@ -629,15 +687,10 @@ class XianyuApis:
             'spm_pre': 'a21ybx.item.want.1.14ad3da6ALVq3n',
             'log_id': '14ad3da6ALVq3n',
         }
-        with self._session_lock:
-            token = self._cookie_value('_m_h5_tk').split('_')[0]
-            params['sign'] = generate_sign(params['t'], token, data_val)
-            response, payload = self._post_json(
-                self.url,
-                headers=browser_headers(content_type="application/x-www-form-urlencoded"),
-                params=params,
-                data={'data': data_val},
-            )
+        response, payload = self._post_signed_rotating(
+            self.url, params, {'data': data_val},
+            browser_headers(content_type="application/x-www-form-urlencoded"),
+        )
         if self._is_success_response(payload):
             data = payload.get("data")
             if not isinstance(data, dict) or not isinstance(data.get("accessToken"), str) or not data.get("accessToken"):
@@ -666,6 +719,7 @@ class XianyuApis:
             ensure_ascii=True,
             separators=(",", ":"),
         )
+        self._renew_login()
         try:
             result = self._single_token_request(device_id, data_val)
         except XianyuAuthenticationError as exc:
@@ -673,7 +727,8 @@ class XianyuApis:
                 logger.error("Token请求需要人工处理 code={}", exc.code)
                 raise
             logger.warning("Token会话过期，执行本轮唯一一次Session恢复")
-            if not self.hasLogin(device_id=device_id):
+            renewed = self._renew_login(recovery=True)
+            if not renewed and not self.hasLogin(device_id=device_id):
                 raise XianyuAuthenticationError("session_expired") from None
             try:
                 result = self._single_token_request(device_id, data_val)

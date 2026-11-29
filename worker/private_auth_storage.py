@@ -1,12 +1,15 @@
-"""账号私有认证材料的分层读写。
+"""Keep account login cookies, their scopes and renewal timing in private files."""
 
-长期 cookies.txt 永远只读；运行时只持久化两个 MTOP 短期 Cookie。
-"""
-
+import copy
+import hashlib
+import io
 import json
 import os
+import re
 import stat
+import time
 import uuid
+from http.cookiejar import CookieJar, LWPCookieJar, LoadError
 
 
 MTOP_COOKIE_NAMES = frozenset({"_m_h5_tk", "_m_h5_tk_enc"})
@@ -45,6 +48,106 @@ class PrivateAuthStorage:
         self.state_dir = os.path.abspath(state_dir)
         self.long_cookie_path = os.path.join(self.state_dir, "cookies.txt")
         self.short_cookie_path = os.path.join(self.state_dir, "mtop_cookies.json")
+        self.snapshot_path = os.path.join(self.state_dir, "passport_cookies.lwp")
+        self.renewal_path = os.path.join(self.state_dir, "passport_renewal.json")
+        self.baseline_fingerprint = None
+        self.authorized_at = 0.0
+
+    @staticmethod
+    def _baseline_digest(header):
+        values = parse_cookie_header(header)
+        raw = json.dumps(values, sort_keys=True, separators=(",", ":")).encode()
+        return hashlib.sha256(raw).hexdigest()
+
+    def load_cookie_jar(self, fallback=""):
+        baseline = self.load_long_cookie_header(fallback)
+        try:
+            raw = self._read_regular_file(self.snapshot_path, MAX_COOKIE_FILE_BYTES, require_private=True)
+        except FileNotFoundError:
+            return None
+        marker = re.search(r"^# baseline-sha256=([a-f0-9]{64})$", raw, re.MULTILINE)
+        digest = self._baseline_digest(baseline)
+        if marker is None or marker.group(1) != digest:
+            return None
+        jar = LWPCookieJar()
+        try:
+            jar._really_load(io.StringIO(raw), "<private-login-cookies>", True, False)
+        except (LoadError, TypeError, ValueError) as error:
+            raise RuntimeError("login cookie snapshot is invalid") from error
+        issued = re.search(r"^# authorized-at=([0-9.]+)$", raw, re.MULTILINE)
+        self.authorized_at = float(issued.group(1)) if issued else time.time()
+        self.baseline_fingerprint = digest
+        return jar
+
+    def _current_baseline(self):
+        baseline = self.load_long_cookie_header()
+        if self.baseline_fingerprint != self._baseline_digest(baseline):
+            raise RuntimeError("login credentials were replaced")
+        return baseline
+
+    def persist_session_cookies(self, cookies):
+        if self.baseline_fingerprint is None or not isinstance(cookies, CookieJar):
+            return
+        baseline = self._current_baseline()
+        expected_user = parse_cookie_header(baseline).get("unb")
+        jar = LWPCookieJar()
+        for cookie in cookies:
+            domain = str(cookie.domain or "").lstrip(".").lower()
+            if domain != "goofish.com" and not domain.endswith(".goofish.com"):
+                continue
+            if cookie.name == "unb" and cookie.value != expected_user:
+                raise RuntimeError("login account changed")
+            jar.set_cookie(copy.copy(cookie))
+        raw = (
+            "#LWP-Cookies-2.0\n"
+            f"# baseline-sha256={self.baseline_fingerprint}\n"
+            f"# authorized-at={self.authorized_at:.6f}\n"
+            + jar.as_lwp_str(ignore_discard=True, ignore_expires=True)
+        )
+        try:
+            previous = self._read_regular_file(self.snapshot_path, MAX_COOKIE_FILE_BYTES, require_private=True)
+        except FileNotFoundError:
+            previous = None
+        if raw != previous:
+            self._write_private_file(self.snapshot_path, raw)
+
+    def load_renewal_state(self):
+        self._current_baseline()
+        try:
+            raw = self._read_regular_file(self.renewal_path, 8192, require_private=True)
+        except FileNotFoundError:
+            return {}
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise RuntimeError("renewal state is invalid")
+        return value if value.get("baseline") == self.baseline_fingerprint else {}
+
+    def save_renewal_state(self, value):
+        self._current_baseline()
+        payload = dict(value, baseline=self.baseline_fingerprint)
+        self._write_private_file(self.renewal_path, json.dumps(payload, separators=(",", ":")))
+
+    def _write_private_file(self, target, content):
+        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+        temporary = os.path.join(self.state_dir, f".auth.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+            os.chmod(target, 0o600)
+            directory = os.open(self.state_dir, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
 
     @staticmethod
     def _read_regular_file(path, maximum_bytes, *, require_private=False):

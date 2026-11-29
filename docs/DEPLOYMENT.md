@@ -2,6 +2,13 @@
 
 本文档介绍两种部署方式：**Docker Compose（推荐）**与 **Ubuntu 原生安装**。Windows 用户使用 Docker Desktop 运行同一套 Docker 部署。
 
+## v0.5.0 更新说明
+
+- 更新后会展示本次内容，只有点击“我已知晓”并保存成功才不再提示；确认按工作台用户和版本保存，未确认时刷新仍可查看。
+- 运行表改为累计运行与重授权次数。旧版没有的历史不补造，自动续期不算一次新授权。
+- 资料保护、独立卡池与模板契约已包含；此版本不提供自动擦亮、自动改价或自动评价。
+- 普通安装继续使用 HTTP 官方扫码；可选独立浏览器辅助服务的源码与配置边界见[官方浏览器扫码说明](OFFICIAL_BROWSER_LOGIN.md)，不自动安装 GUI 浏览器或调整主 API 沙箱权限。
+
 ## 部署方式一：Docker Compose（推荐）
 
 该方式适用于各类 Linux 服务器与本地容器环境，环境依赖自包含，升级与维护流程清晰。
@@ -12,7 +19,7 @@
 ### 2. 获取 Release 安装包
 从 GitHub Releases 下载正式版源码安装包：
 ```bash
-VERSION=0.4.7
+VERSION=0.5.0
 curl -fLO "https://github.com/tswawa/xianyu-saas/releases/download/v${VERSION}/xianyu-saas-${VERSION}-source.zip"
 unzip -q "xianyu-saas-${VERSION}-source.zip"
 cd "xianyu-saas-${VERSION}"
@@ -90,10 +97,10 @@ docker compose up -d --build
 
 ### 2. 首次安装
 
-从官方 GitHub Releases 下载对应架构的安装器，执行 `install` 命令。以下命令安装 0.4.7，ARM64 机器请将 `ARCH` 改为 `aarch64`：
+从官方 GitHub Releases 下载对应架构的安装器，执行 `install` 命令。以下命令安装 0.5.0，ARM64 机器请将 `ARCH` 改为 `aarch64`：
 
 ```bash
-VERSION=0.4.7
+VERSION=0.5.0
 ARCH=x86_64  # ARM64 改为 aarch64
 curl -fLO "https://github.com/tswawa/xianyu-saas/releases/download/v${VERSION}/xianyu-saas-${VERSION}-linux-${ARCH}"
 chmod +x "xianyu-saas-${VERSION}-linux-${ARCH}"
@@ -102,7 +109,7 @@ sudo "./xianyu-saas-${VERSION}-linux-${ARCH}" install --version "$VERSION"
 
 也可以通过仓库内的在线安装脚本自动识别架构并安装：
 ```bash
-sudo bash deploy/install.sh --version 0.4.7
+sudo bash deploy/install.sh --version 0.5.0
 ```
 
 - **访问地址**：`http://127.0.0.1:8096/xianyu-saas/`
@@ -196,7 +203,7 @@ sudo xianyu-saas doctor
 v0.4.6 以前的发布附件已撤下，不再通过旧版安装器或 v0.4.0 基线包进行安装与修复。已接入内置启动器的 v0.4.5、v0.4.6 可在网页更新到当前正式版；未接入的历史环境按以下方式处理。
 
 - **旧版 Docker 实例升级**：既有旧版 Docker 安装未接入内置启动器时，**重新运行安装脚本不会自动迁移或替换已有容器镜像**（脚本重跑仅执行 `docker start` 启动既有容器）。在维护窗口停止旧容器，保留业务数据挂载与环境配置，使用 v0.4.6 或后续正式版源码安装包重新构建应用容器，并接回原有数据；
-- **Ubuntu 旧版实例修复**：下载 v0.4.7 或后续正式版安装器，显式指定目标版本（例如 `install --version 0.4.7`；在线脚本为 `sudo bash deploy/install.sh --version 0.4.7`）。安装器会核验旧安装的签名与服务模板；无法通过核验的历史布局需保留原数据、主密钥与环境配置后人工迁移，不能依靠已撤下的旧附件恢复安装。
+- **Ubuntu 旧版实例修复**：下载 v0.5.0 或后续正式版安装器，显式指定目标版本（例如 `install --version 0.5.0`；在线脚本为 `sudo bash deploy/install.sh --version 0.5.0`）。安装器会核验旧安装的签名与服务模板；无法通过核验的历史布局需保留原数据、主密钥与环境配置后人工迁移，不能依靠已撤下的旧附件恢复安装。
 - **旧版独立特权更新器兼容**：早期设计的独立更新器组件（`docker-compose.updates.yml` 与 systemd 独立更新服务）代码在系统中继续保留向后兼容，但已不再作为推荐路径。
 
 ---

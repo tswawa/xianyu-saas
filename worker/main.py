@@ -573,13 +573,21 @@ class XianyuLive:
                 initial_auth_status["code"]
             )
         self.auth_storage = PrivateAuthStorage(self.state_dir)
-        self.cookies_str = self.auth_storage.merged_cookie_header(cookies_str or "")
-        self.cookies = trans_cookies(self.cookies_str)
-        if hasattr(self.xianyu, "update_cookies"):
-            self.xianyu.update_cookies(self.cookies)
+        jar = self.auth_storage.load_cookie_jar(cookies_str or "")
+        if jar is not None and hasattr(self.xianyu, "restore_login_cookies"):
+            self.xianyu.restore_login_cookies(jar, self.auth_storage)
+            self.cookies_str = self.xianyu.cookie_header_snapshot()
         else:
-            self.xianyu.session.cookies.update(self.cookies)
+            self.cookies_str = self.auth_storage.merged_cookie_header(cookies_str or "")
+            initial_cookies = trans_cookies(self.cookies_str)
+            if hasattr(self.xianyu, "update_cookies"):
+                self.xianyu.update_cookies(initial_cookies)
+            else:
+                self.xianyu.session.cookies.update(initial_cookies)
+        self.cookies = trans_cookies(self.cookies_str)
         self.myid = self.cookies.get('unb')
+        if not self.myid and jar is not None:
+            self.myid = trans_cookies(self.auth_storage.load_long_cookie_header(cookies_str or "")).get('unb')
         if not self.myid:
             if not initial_auth_status["needs_human"]:
                 self.auth_state_store.update(
@@ -1139,6 +1147,7 @@ class XianyuLive:
         session = getattr(self.xianyu, "session", None)
         cookies = getattr(session, "cookies", {})
         self.auth_storage.persist_short_cookies(cookies)
+        self.auth_storage.persist_session_cookies(cookies)
         if hasattr(self.xianyu, "cookie_header_snapshot"):
             snapshot = self.xianyu.cookie_header_snapshot()
             if snapshot:
@@ -1232,16 +1241,36 @@ class XianyuLive:
         needed = any(config.get("delivery") == "redeem" for config in self.products.values())
         path = self._state_input_path("redeem_codes.json")
         file_signature = _reply_rules_file_signature(path) if needed else None
-        signature = (needed, file_signature)
+        pool_path = self._state_input_path("card_pool.json")
+        signature = (needed, file_signature, _reply_rules_file_signature(pool_path) if needed else None)
         if not force and signature == self._redeem_pool_signature:
             return
         self.redeem_inventory_available = False
+        self.redeem_enabled_pools = set()
         if needed and file_signature is not None:
             try:
+                meta = self.delivery_store._load_json(pool_path)
+                enabled = {"redeem"}
+                if isinstance(meta, dict) and "pools" in meta:
+                    if meta.get("version") != 2 or not isinstance(meta["pools"], list):
+                        raise DeliveryStoreError("invalid card pool registry")
+                    seen = set()
+                    enabled = set()
+                    for pool in meta["pools"]:
+                        identifier = pool.get("id") if isinstance(pool, dict) else None
+                        if (not isinstance(identifier, str) or not DeliveryStore.POOL_ID_PATTERN.fullmatch(identifier)
+                                or identifier in seen or type(pool.get("enabled", True)) is not bool):
+                            raise DeliveryStoreError("invalid card pool registry")
+                        seen.add(identifier)
+                        if pool.get("enabled", True):
+                            enabled.add(identifier)
+                elif meta is not None and (not isinstance(meta, dict) or "version" in meta):
+                    raise DeliveryStoreError("invalid card pool registry")
                 self.delivery_store.import_inventory(path, "redeem")
             except DeliveryStoreError as exc:
                 logger.error("卡密库存配置无效，已暂停卡密发货 error={}", type(exc).__name__)
             else:
+                self.redeem_enabled_pools = enabled
                 self.redeem_inventory_available = True
         self._redeem_pool_signature = signature
 
@@ -1324,6 +1353,13 @@ class XianyuLive:
                 # but must not authorize either replies or delivery.
                 continue
             config = dict(config)
+            if config["delivery"] == "redeem":
+                identifier = config.get("pool_id", "redeem")
+                if not isinstance(identifier, str) or not DeliveryStore.POOL_ID_PATTERN.fullmatch(identifier):
+                    raise RuntimeError("卡密商品必须配置有效卡池")
+                message = config.get("payload")
+                if message is not None and (not isinstance(message, str) or len(message.strip()) > MAX_MATERIAL_PAYLOAD_CHARS or "\x00" in message):
+                    raise RuntimeError("卡密发货话术无效")
             if config["delivery"] == "material":
                 material_payload = config.get("payload")
                 if material_payload is None:
@@ -2142,7 +2178,7 @@ class XianyuLive:
                 self.delivery_store.mark_order_manual_review(order_key, "unsupported_item")
                 return "manual_review"
             delivery_type = item_config.get("delivery")
-            if delivery_type == "redeem" and not self.redeem_inventory_available:
+            if delivery_type == "redeem" and (not self.redeem_inventory_available or item_config.get("pool_id", "redeem") not in getattr(self, "redeem_enabled_pools", {"redeem"})):
                 self.delivery_store.mark_order_manual_review(order_key, "inventory_state_changed")
                 return "manual_review"
             if delivery_type == "material" and current.quantity not in (None, 1):
@@ -2151,6 +2187,11 @@ class XianyuLive:
                 )
                 return "manual_review"
             delivery_payload = None
+            if delivery_type == "redeem":
+                if current.delivery_type == "redeem" and current.pool_id != item_config.get("pool_id", "redeem"):
+                    self.delivery_store.mark_order_manual_review(order_key, "inventory_pool_changed")
+                    return "manual_review"
+                delivery_payload = current.payload or item_config.get("payload") or None
             if delivery_type == "pan":
                 try:
                     delivery_payload = current.payload or self._pan_payload_for(item_config)
@@ -2180,6 +2221,7 @@ class XianyuLive:
                 delivery_type,
                 quantity=current.quantity or 1,
                 delivery_payload=delivery_payload,
+                pool_id=item_config.get("pool_id", "redeem"),
             )
             if reservation.status in {"delivered", "manual_review", "cancelled", "expired"}:
                 return reservation.status
@@ -2206,10 +2248,16 @@ class XianyuLive:
                         raise OrderVerificationRejected("pan_resource_unavailable") from None
                     if latest_payload != reservation.payload:
                         raise OrderVerificationRejected("pan_resource_unavailable")
+                if reservation.delivery_type == "redeem":
+                    if latest_config.get("pool_id", "redeem") != reservation.pool_id:
+                        raise OrderVerificationRejected("inventory_pool_changed")
+                    if (latest_config.get("payload") or None) != reservation.payload:
+                        raise OrderVerificationRejected("inventory_state_changed")
                 if (
                     reservation.delivery_type == "redeem"
                     and (
                         not self.redeem_inventory_available
+                        or reservation.pool_id not in getattr(self, "redeem_enabled_pools", {"redeem"})
                         or not self.delivery_store.order_inventory_is_sendable(order_key)
                     )
                 ):

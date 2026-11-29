@@ -4,7 +4,7 @@
 
   const API_PREFIX = "/xianyu-saas";
   const QR_LOGIN_POLL_MS = 1500;
-  const ASSET_VERSION = "20261003-01";
+  const ASSET_VERSION = "20261129-03";
   const AI_TEXT_PLACEHOLDERS = new Set(["无", "暂无", "没有", "未填写", "待填写", "待补充", "占位", "n/a", "na", "none", "null", "todo", "tbd"]);
   const ICONS = API_PREFIX + "/assets/icons.svg?v=" + ASSET_VERSION + "#";
   // 旧版视图 key → 新版视图 key（历史会话/书签兜底）。
@@ -50,6 +50,7 @@
     versionUpdate: null,
     platformUpdate: null,
     versionLoadedPublic: false,
+    releaseNotice: newReleaseNoticeState(),
     settingsAi: {
       connection: null,
       verificationToken: "",
@@ -2377,10 +2378,11 @@
     const loginId = state.qrLogin.loginId;
     const accountKey = state.qrLogin.accountKey;
     if (!loginId || !accountKey || state.qrLogin.generation !== generation) return;
+    const imagePath = state.qrLogin.status === "verification" ? "/verification.png" : "/qr.svg";
     clearQrLoginImage();
     let response;
     try {
-      response = await fetch(API_PREFIX + "/api/bot/login/" + encodeURIComponent(loginId) + "/qr.svg", qrLoginRequestOptions(accountKey, {
+      response = await fetch(API_PREFIX + "/api/bot/login/" + encodeURIComponent(loginId) + imagePath, qrLoginRequestOptions(accountKey, {
         credentials: "same-origin",
       }));
     } catch (error) {
@@ -2389,7 +2391,8 @@
     if (state.qrLogin.generation !== generation) return;
     if (!response.ok) await readResponse(response);
     const contentType = String(response.headers.get("content-type") || "").toLowerCase();
-    if (!contentType.startsWith("image/svg+xml")) throw new ApiError("二维码响应无效，请刷新后重试");
+    const expectedType = imagePath === "/verification.png" ? "image/png" : "image/svg+xml";
+    if (!contentType.startsWith(expectedType)) throw new ApiError("二维码响应无效，请刷新后重试");
     const blob = await response.blob();
     if (!blob.size || blob.size > 512 * 1024) throw new ApiError("二维码响应无效，请刷新后重试");
     if (state.qrLogin.generation !== generation) return;
@@ -2423,6 +2426,15 @@
     const detail = error?.detail && typeof error.detail === "object" ? error.detail : {};
     clearQrLoginPoll();
     recordQrExpiry(detail.login_expires_in);
+    if (["shop_identity_mismatch", "shop_already_connected"].includes(detail.code) && detail.can_choose_shop === true) {
+      clearQrLoginImage();
+      login.status = "identity_choice";
+      login.message = cookieErrorMessage(error);
+      login.targetAccountKey = typeof detail.target_account_key === "string" ? detail.target_account_key : "";
+      login.destination = null;
+      login.retryAt = 0;
+      return;
+    }
     const delay = typeof detail.retry_after === "number" && Number.isFinite(detail.retry_after)
       ? Math.max(0, Math.min(Math.ceil(detail.retry_after), 86400)) : 0;
     const remaining = qrRemaining(login.expiresAt);
@@ -2463,6 +2475,9 @@
       starting: ["正在生成二维码", "请稍候"],
       waiting: ["请使用闲鱼 App 扫码", "打开闲鱼 App，扫描上方二维码"],
       scanned: ["已扫码", "请在手机上确认登录"],
+      verification: ["闲鱼安全验证", "请用闲鱼 App 扫描验证二维码，完成后自动继续"],
+      keep_login: ["保持登录", "是否在这台服务器保持登录？"],
+      identity_choice: ["扫码账号与当前店铺不同", "原店铺资料未改动，请选择接入位置。"],
       syncing: ["登录成功", "正在识别店铺和商品"],
       sync_error: ["店铺识别未完成", login.retryAction === "complete" ? "冷却已结束，可以重试本次店铺识别。" : "请重新扫码后再连接店铺。"],
       cooldown: ["连接暂时等待", login.retryAction === "start" ? `请等待 ${wait} 秒后再生成二维码。` : `请等待 ${wait} 秒后再继续，本次会话剩余 ${remaining} 秒。`],
@@ -2483,8 +2498,26 @@
       refresh.classList.toggle("is-loading", Boolean(login.operation));
       text(refresh.querySelector("span"), wait ? `等待 ${wait} 秒` : login.retryAction === "complete" ? "重试连接" : login.retryAction === "poll" ? "继续检查" : "生成二维码");
     }
+    const choices = $("#keepXianyuLoginChoices");
+    if (choices) choices.hidden = login.status !== "keep_login";
+    for (const selector of ["#keepXianyuLogin", "#onceXianyuLogin"]) {
+      const button = $(selector);
+      if (button) button.disabled = Boolean(login.operation) || (selector === "#keepXianyuLogin" && login.keepLoginUnavailable === true);
+    }
+    const identityChoices = $("#xianyuIdentityChoices");
+    if (identityChoices) identityChoices.hidden = login.status !== "identity_choice";
+    const existingShop = $("#connectExistingXianyuShop");
+    if (existingShop) {
+      existingShop.hidden = !login.targetAccountKey;
+      existingShop.disabled = Boolean(login.operation);
+    }
+    const newShop = $("#connectNewXianyuShop");
+    if (newShop) {
+      newShop.hidden = Boolean(login.targetAccountKey);
+      newShop.disabled = Boolean(login.operation);
+    }
     const image = $("#xianyuQrImage");
-    const showQr = ["waiting", "scanned", "paused"].includes(login.status) && Boolean(login.objectUrl);
+    const showQr = ["waiting", "scanned", "verification", "paused"].includes(login.status) && Boolean(login.objectUrl);
     if (image) image.hidden = !showQr;
     const placeholder = $("#qrLoginPlaceholder");
     if (placeholder) {
@@ -2493,7 +2526,7 @@
       const icon = placeholder.querySelector("use");
       if (icon) icon.setAttribute("href", ICONS + (wait ? "clock" : "refresh-cw"));
     }
-    if (wait || (remaining && ["waiting", "scanned", "sync_error", "cooldown", "paused"].includes(login.status))) {
+    if (wait || (remaining && ["waiting", "scanned", "verification", "keep_login", "identity_choice", "sync_error", "cooldown", "paused"].includes(login.status))) {
       const generation = login.generation;
       login.retryTimer = window.setTimeout(() => {
         if (state.qrLogin.generation === generation) renderQrLogin();
@@ -2524,6 +2557,9 @@
       operation: "",
       polling: false,
       autoRetried: false,
+      keepLoginUnavailable: false,
+      targetAccountKey: "",
+      destination: null,
     };
     renderQrLogin();
   }
@@ -2575,10 +2611,11 @@
     renderQrLogin();
     try {
       if (completed?.account?.key && completed.account.key !== state.activeAccountKey) {
-        state.activeAccountKey = String(completed.account.key);
-        persistAccountKey(state.activeAccountKey);
+        await loadAccounts();
+        await switchShopAccount(String(completed.account.key), { keepQrLogin: true });
+      } else {
+        await refreshState();
       }
-      await refreshState();
       await loadAccounts().catch(() => {});
       const account = currentAccount();
       const displayName = $("#shopDisplayNameInput");
@@ -2590,8 +2627,12 @@
     if (state.qrLogin.generation !== generation) return;
     resetQrLogin();
     closeDialog("xianyuLoginDialog");
-    showToast("店铺连接成功");
-      showView("shops");
+    if (completed?.long_login_present === false) {
+      showToast("店铺已连接，本次未取得长期登录", "warning");
+    } else {
+      showToast("店铺连接成功");
+    }
+    showView("shops");
   }
 
   async function completeQrLogin(generation) {
@@ -2609,7 +2650,7 @@
     try {
       const result = await api("/api/bot/login/complete", qrLoginRequestOptions(accountKey, {
         method: "POST",
-        body: JSON.stringify({ login_id: loginId }),
+        body: JSON.stringify({ login_id: loginId, ...(login.destination || {}) }),
       }));
       if (state.qrLogin.generation !== generation) return;
       if (!loginResponseIsSafe(result)) throw new ApiError("登录响应包含了不安全数据，已中止连接");
@@ -2646,6 +2687,45 @@
     }
   }
 
+  async function confirmQrKeepLogin(enabled) {
+    const login = state.qrLogin;
+    if (login.status !== "keep_login" || login.operation || !login.loginId) return;
+    login.operation = "confirm";
+    clearQrLoginPoll();
+    renderQrLogin();
+    try {
+      const result = await api(
+        "/api/bot/login/" + encodeURIComponent(login.loginId) + "/confirm",
+        qrLoginRequestOptions(login.accountKey, {
+          method: "POST",
+          body: JSON.stringify({ keep_login: enabled }),
+        }),
+      );
+      if (state.qrLogin !== login) return;
+      if (!loginResponseIsSafe(result) || result?.status !== "confirmed") {
+        throw new ApiError("登录确认未完成，请重新扫码");
+      }
+      recordQrExpiry(result.expires_in);
+      login.operation = "";
+      await completeQrLogin(login.generation);
+    } catch (error) {
+      if (state.qrLogin !== login) return;
+      if (error?.detail?.code === "keep_login_failed") {
+        login.status = "keep_login";
+        login.keepLoginUnavailable = true;
+        login.message = "未保存长期登录，可选择仅本次登录。";
+      } else {
+        login.status = "error";
+        login.message = error.message || "登录确认未完成，请重新扫码";
+      }
+    } finally {
+      if (state.qrLogin === login) {
+        login.operation = "";
+        renderQrLogin();
+      }
+    }
+  }
+
   async function pollQrLogin(generation) {
     const login = state.qrLogin;
     const loginId = login.loginId;
@@ -2668,6 +2748,23 @@
         await finishQrLogin(generation);
         return;
       }
+      if (status === "verification") {
+        const changed = login.status !== "verification";
+        login.status = "verification";
+        login.message = "";
+        if (changed || !login.objectUrl) await loadQrLoginImage(generation);
+        renderQrLogin();
+        scheduleQrLoginPoll(generation, 5000);
+        return;
+      }
+      if (status === "keep_login") {
+        login.status = "keep_login";
+        login.message = "";
+        clearQrLoginPoll();
+        clearQrLoginImage();
+        renderQrLogin();
+        return;
+      }
       if (status === "confirmed") {
         await completeQrLogin(generation);
         return;
@@ -2687,7 +2784,7 @@
       renderQrLogin();
       if (state.qrLogin.status !== "expired") {
         const delay = state.qrLogin.status === "scanned"
-          ? QR_LOGIN_POLL_MS
+          ? Math.max(5000, QR_LOGIN_POLL_MS)
           : Math.min(6000, Math.round(QR_LOGIN_POLL_MS * (1.45 ** Math.min(state.qrLogin.pollAttempts, 4))));
         scheduleQrLoginPoll(generation, delay);
       }
@@ -2933,6 +3030,7 @@
   }
 
   function clearSession(showMessage = true) {
+    resetReleaseNotice();
     resetPlatformUpdates();
     resetQrLogin();
     stopMerchantPolling();
@@ -3093,7 +3191,7 @@
     return state.accounts;
   }
 
-  async function switchShopAccount(accountKey) {
+  async function switchShopAccount(accountKey, { keepQrLogin = false } = {}) {
     const key = String(accountKey || "").trim();
     const account = state.accounts.find((item) => item.key === key && item.enabled !== false);
     if (!account || key === state.activeAccountKey) return;
@@ -3121,7 +3219,7 @@
     resetConversationCommands();
     resetAutomationMutations();
     persistAccountKey(key);
-    void cancelQrLogin(true, true);
+    if (!keepQrLogin) void cancelQrLogin(true, true);
     ["quickRepliesDialog", "batchDeliveryDialog", "templateEditorDialog", "cardsEditorDialog", "confirmDialog"].forEach(closeDialog);
     state.confirmAction = null;
     state.config = null;
@@ -3767,32 +3865,21 @@
   function canonicalTemplateDelivery(value, fallback = "redeem") {
     const lower = String(value || "").trim().toLowerCase();
     if (["redeem", "account", "card", "key", "code", "卡密", "兑换码", "激活码"].includes(lower)) return "redeem";
-    if (["pan", "file", "link", "text", "网盘", "网盘资料"].includes(lower)) return "pan";
+    if (["pan", "file", "link", "网盘", "网盘资料"].includes(lower)) return "pan";
+    if (["material", "text", "文字", "固定文字资料"].includes(lower)) return "material";
     return fallback;
   }
 
   function templateDeliveryInfo(template) {
-    const raw = String(template?.delivery || template?.delivery_type || "").trim();
-    const lower = raw.toLowerCase();
-    const description = String(template?.description || "").trim();
-    const payload = template?.payload_set && typeof template.payload_set === "object" ? template.payload_set : {};
-    if (lower === "redeem" || lower === "pan") {
-      return {
-        delivery: lower,
-        label: lower === "redeem" ? "兑换码" : "网盘资料",
-        poolName: lower === "redeem" ? String(payload.pool_name || payload.name || "").trim() : "",
-        script: description,
-      };
-    }
-    const poolName = String(payload.pool_name || payload.name || template.resource_match || "").trim();
-    const delivery = canonicalTemplateDelivery(lower, poolName ? "redeem" : "pan");
-    const typeOnly = /^(account|card|key|code|file|link|text|网盘资料?|网盘|兑换码|卡密)$/i.test(raw.trim());
-    const script = (typeOnly && description) || raw || description;
+    const delivery = canonicalTemplateDelivery(template?.delivery || template?.delivery_type, "material");
+    const poolId = delivery === "redeem" ? String(template?.pool_id || "redeem") : "";
+    const pool = cardsPools().find((item) => String(item.id) === poolId);
     return {
       delivery,
-      label: delivery === "redeem" ? "兑换码" : "网盘资料",
-      poolName: delivery === "redeem" ? poolName : "",
-      script,
+      label: { material: "固定文字资料", redeem: "卡密", pan: "网盘资源" }[delivery],
+      poolId,
+      poolName: pool?.name || (poolId === "redeem" ? "默认卡密池" : poolId),
+      script: String(template?.description || "").trim(),
     };
   }
 
@@ -3819,15 +3906,16 @@
       ).join("") + (itemIds.length > 4 ? '<span class="template-card-product-chip">+' + (itemIds.length - 4) + "</span>" : "");
       const script = info.script
         ? (info.script.length > 72 ? info.script.slice(0, 72) + "…" : info.script)
-        : "未填写发货话术";
-      const poolLine = info.poolName || (info.delivery === "redeem" ? "兑换码库存" : "无（纯话术/网盘链接）");
+        : "--";
+      const poolLine = info.poolName || "--";
       return '<article class="template-card" data-template-id="' + esc(id) + '">' +
         '<div class="template-card-head"><h3>' + esc(template.name || "未命名模板") + '</h3>' +
         '<span class="eyebrow">已绑定 ' + esc(itemCount) + " 个商品</span></div>" +
         '<div class="template-card-meta">' +
         '<div><strong>类型</strong><span>' + esc(info.label) + "</span></div>" +
-        '<div><strong>绑定卡密池</strong><span>' + esc(poolLine) + "</span></div>" +
-        '<div><strong>发货话术</strong><span class="template-card-preview">' + esc(script) + "</span></div>" +
+        (info.delivery === "redeem" ? '<div><strong>卡密池</strong><span>' + esc(poolLine) + "</span></div>" : "") +
+        '<div><strong>发货内容</strong><span>' + (template.payload_set || info.delivery === "pan" ? "已设置" : info.delivery === "redeem" ? "默认话术" : "未设置") + "</span></div>" +
+        '<div><strong>备注</strong><span class="template-card-preview">' + esc(script) + "</span></div>" +
         '<div><strong>绑定商品</strong><span class="template-card-products">' + (chips || '<span class="template-card-product-chip">未绑定商品</span>') + "</span></div>" +
         "</div>" +
         '<div class="template-card-actions">' +
@@ -3881,9 +3969,10 @@
       const used = Number(pool.used || 0);
       const reserved = Number(pool.reserved ?? Math.max(0, total - available - used));
       const enabled = pool.enabled !== false;
-      const stock = "可用 " + available + " / 总 " + total + (reserved > 0 ? " / 预占 " + reserved : "");
+      const quarantined = Number(pool.quarantined || 0);
+      const stock = "可用 " + available + " / 总 " + total + (reserved > 0 ? " / 预占 " + reserved : "") + (quarantined > 0 ? " / 隔离 " + quarantined : "");
       return '<div class="cards-row" data-cards-id="' + esc(id) + '">' +
-        '<span class="cards-row-id">' + esc(id || "--") + "</span>" +
+        '<span class="cards-row-id" title="' + esc(id) + '">' + esc(id || "--") + "</span>" +
         '<div class="cards-row-name"><strong>' + esc(pool.name || "未命名卡密池") + '</strong><small>' + esc(pool.note || "无备注") + "</small></div>" +
         '<span class="badge ' + (available > 0 ? "badge-green" : "badge-muted") + '">' + esc(stock) + "</span>" +
         '<span class="badge ' + (enabled ? "badge-green" : "badge-muted") + '">' + (enabled ? "启用" : "停用") + "</span>" +
@@ -3915,6 +4004,7 @@
       state.cards = data && typeof data === "object" ? data : null;
       state.cardsAccountKey = context.accountKey;
       renderCards();
+      if (state.view === "templates") renderTemplates();
       return state.cards;
     }).finally(() => {
       if (state.cardsLoad === load) state.cardsLoad = null;
@@ -3939,8 +4029,8 @@
     setBusy(button, true);
     try {
       const result = await accountScopedApi(context, "/api/bot/cards", {
-        method: "PUT",
-        body: JSON.stringify({ name, note, codes: [] }),
+        method: "POST",
+        body: JSON.stringify({ name, note, codes: [], expected_revision: state.cards?.revision || null }),
       });
       if (!accountContextMatches(context)) return;
       state.cards = result && typeof result === "object" ? result : state.cards;
@@ -3963,8 +4053,17 @@
   async function openTemplateEditor(templateId = "") {
     const context = captureAccountContext();
     const generation = ++state.templateEditorOpenGeneration;
+    const editingId = String(templateId || "");
+    let detail = null;
+    let resources = [];
     try {
-      await Promise.all([loadCards(), loadProducts()]);
+      const loaded = await Promise.all([
+        loadCards({ force: true }), loadProducts(),
+        accountScopedApi(context, "/api/bot/templates/resources").catch(() => ({ resources: [] })),
+        editingId ? accountScopedApi(context, "/api/bot/templates/" + encodeURIComponent(editingId)) : Promise.resolve(null),
+      ]);
+      detail = loaded[3]?.template || null;
+      resources = Array.isArray(loaded[2]?.resources) ? loaded[2].resources : [];
       if (!accountContextMatches(context) || generation !== state.templateEditorOpenGeneration || state.view !== "templates") return;
       if (state.productsTruncatedAccountKey !== context.accountKey) {
         // Passive product refreshes do not establish catalog completeness.
@@ -3981,30 +4080,35 @@
       return;
     }
     if (!accountContextMatches(context) || generation !== state.templateEditorOpenGeneration || state.view !== "templates") return;
-    const editingId = String(templateId || "");
-    const template = editingId ? state.templates.find((item) => String(item.id) === editingId) : null;
+    const template = editingId ? detail : null;
     const editing = Boolean(template);
-    const deliveryInfo = editing ? templateDeliveryInfo(template) : { delivery: "redeem" };
+    const deliveryInfo = editing ? templateDeliveryInfo(template) : { delivery: "material", poolId: "" };
     state.templateEditor = {
       editingId: editing ? String(template.id) : "",
       productIds: editing ? (Array.isArray(template.item_ids) ? template.item_ids.map(String) : []) : [],
       resourceMatch: editing && Array.isArray(template.resource_match) ? template.resource_match.map(String) : [],
+      resources,
       delivery: deliveryInfo.delivery,
     };
     text("#templateEditorTitle", editing ? "编辑发货模板" : "创建发货模板");
-    const deliveryTypeInput = $("#templateDeliveryTypeInput");
-    if (deliveryTypeInput) deliveryTypeInput.value = deliveryInfo.delivery;
+    $("#templateDeliveryTypeInput").value = deliveryInfo.delivery;
     $("#templateNameInput").value = template?.name || "";
-    $("#templateDeliveryInput").value = template?.description || "";
+    $("#templateDeliveryInput").value = template?.payload || "";
+    $("#templateDescriptionInput").value = template?.description || "";
+    $("#templateEnabledInput").checked = template?.enabled !== false;
     $("#templatePriceInput").value = typeof template?.price === "number" && template.price ? String(template.price) : (template?.price || "");
     const select = $("#templateCardPoolSelect");
     const pools = cardsPools();
-    const selectedPool = deliveryInfo.delivery === "redeem" ? String(pools[0]?.name || pools[0]?.id || "") : "";
     if (select) {
-      select.innerHTML = '<option value="">无（纯话术/网盘链接）</option>' +
-        pools.map((pool) => '<option value="' + esc(String(pool.name || pool.id || "")) + '">' + esc(pool.name || "未命名卡密池") + "</option>").join("");
-      select.value = String(selectedPool || "");
+      select.innerHTML = '<option value="">请选择卡密池</option>' +
+        pools.map((pool) => '<option value="' + esc(String(pool.id)) + '">' + esc(pool.name || "未命名卡密池") + "</option>").join("");
+      select.value = deliveryInfo.poolId || "";
     }
+    const pan = $("#templatePanResourceSelect");
+    const selectedResource = resources.find((row) => JSON.stringify([...row.tags].sort()) === JSON.stringify([...state.templateEditor.resourceMatch].sort()));
+    pan.innerHTML = '<option value="">请选择网盘资源</option>' + resources.map((row) => '<option value="' + esc(row.key) + '"' + (row.available ? "" : " disabled") + '>' + esc(row.name) + "</option>").join("");
+    pan.value = selectedResource?.key || "";
+    renderTemplateTypeFields();
     const picker = $("#templateProductPicker");
     const products = state.products.slice(0, 20);
     if (picker) {
@@ -4022,6 +4126,15 @@
     const dialog = $("#templateEditorDialog");
     if (typeof dialog.showModal === "function") dialog.showModal();
     else dialog.setAttribute("open", "");
+  }
+
+  function renderTemplateTypeFields() {
+    const delivery = canonicalTemplateDelivery($("#templateDeliveryTypeInput").value, "material");
+    $("#templateCardPoolField").hidden = delivery !== "redeem";
+    $("#templatePanResourceField").hidden = delivery !== "pan";
+    $("#templatePayloadField").hidden = delivery === "pan";
+    $("#templateDeliveryInput").required = delivery === "material";
+    text("#templatePayloadLabel", delivery === "redeem" ? "发货话术（可选）" : "自动发送的文字资料");
   }
 
   function reconcileTemplateItemSelection() {
@@ -4045,27 +4158,30 @@
 
   function collectTemplateEditor() {
     const name = $("#templateNameInput").value.trim();
-    const description = $("#templateDeliveryInput").value.trim();
+    const payload = $("#templateDeliveryInput").value.trim();
+    const description = $("#templateDescriptionInput")?.value.trim() || "";
     const price = $("#templatePriceInput").value.trim();
-    const poolName = $("#templateCardPoolSelect").value.trim();
-    const itemIds = reconcileTemplateItemSelection();
-    const configuredDelivery = canonicalTemplateDelivery($("#templateDeliveryTypeInput")?.value || state.templateEditor?.delivery, "redeem");
-    const delivery = poolName ? "redeem" : configuredDelivery;
-    const template = {
-      name,
-      description,
-      price,
-      delivery,
-      item_ids: itemIds,
-      enabled: true,
-    };
-    if (delivery === "pan") {
-      const existingTags = Array.isArray(state.templateEditor?.resourceMatch) ? state.templateEditor.resourceMatch.filter(Boolean) : [];
-      template.resource_match = existingTags.length ? existingTags : [name];
+    const poolId = $("#templateCardPoolSelect").value.trim();
+    const delivery = canonicalTemplateDelivery($("#templateDeliveryTypeInput").value, "material");
+    const enabled = $("#templateEnabledInput")?.checked !== false;
+    const template = { name, description, price, delivery, item_ids: reconcileTemplateItemSelection(), enabled };
+    let error = !name ? "请填写模板名称" : "";
+    if (delivery === "redeem") {
+      const selected = cardsPools().find((pool) => String(pool.id) === poolId);
+      if (!selected || (enabled && selected.enabled === false)) error ||= "请选择有效的卡密池";
+      template.pool_id = poolId;
+      template.payload = payload;
+    } else if (delivery === "material") {
+      template.payload = payload;
+      if (!payload) error ||= "请填写实际发送的文字资料";
+    } else {
+      const selected = (state.templateEditor.resources || []).find((row) => row.key === $("#templatePanResourceSelect").value);
+      template.resource_match = selected?.tags || state.templateEditor.resourceMatch || [];
+      if (enabled && !selected?.available) error ||= "请选择可用的网盘资源";
+      if (!template.resource_match.length) error ||= "请选择网盘资源";
     }
     if (state.templateEditor.editingId) template.id = state.templateEditor.editingId;
-    const valid = Boolean(name) && Boolean(description);
-    return { valid, error: !name ? "请填写模板名称" : !description ? "请填写模板说明" : "", template };
+    return { valid: !error, error, template };
   }
 
   async function saveTemplate(event) {
@@ -4106,7 +4222,7 @@
     if (!template) return;
     const context = captureAccountContext();
     text("#confirmTitle", "删除发货模板");
-    text("#confirmMessage", "删除后该模板不再用于自动发货，已绑定的商品不会受影响。");
+    text("#confirmMessage", "删除后，绑定此模板的商品将不再按它自动发货，已完成订单不变。");
     text("#confirmAction", "确认删除");
     state.confirmAction = async () => {
       if (!accountContextMatches(context)) return;
@@ -4123,12 +4239,19 @@
 
   function openCardsEditor(poolId = "", mode = "import") {
     const pools = cardsPools();
-    const pool = poolId ? pools.find((item) => String(item.id ?? item.key ?? "") === String(poolId)) : null;
-    state.cardsEditor = { editingId: pool ? String(pool.id ?? pool.key ?? "") : "", mode };
-    text("#cardsEditorTitle", pool ? "编辑卡密池" : "导入卡密");
-    $("#cardsPoolNameInput").value = pool?.name || "";
-    $("#cardsNoteInput").value = pool?.note || "";
+    const pool = poolId ? pools.find((item) => String(item.id ?? item.key ?? "") === String(poolId)) : pools[0];
+    if (!pool) { showToast("请先创建卡密池", "error"); return; }
+    state.cardsEditor = { editingId: String(pool.id), mode };
+    text("#cardsEditorTitle", mode === "edit" ? "编辑卡密池" : "导入卡密");
+    const select = $("#cardsPoolSelect");
+    select.innerHTML = pools.map((row) => '<option value="' + esc(row.id) + '">' + esc(row.name) + "</option>").join("");
+    select.value = String(pool.id);
+    select.disabled = mode === "edit";
+    $("#cardsPoolNameInput").value = pool.name || "";
+    $("#cardsNoteInput").value = pool.note || "";
     $("#cardsCodesInput").value = "";
+    $("#cardsPauseResume").checked = false;
+    $("#cardsPauseResumeGroup").hidden = !state.bot?.running;
     formMessage("#cardsEditorMessage", "");
     const dialog = $("#cardsEditorDialog");
     if (typeof dialog.showModal === "function") dialog.showModal();
@@ -4142,11 +4265,12 @@
       String($("#cardsCodesInput").value || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
     ));
     if (!name) return { valid: false, error: "请填写卡密池名称", payload: null };
-    if (!state.cardsEditor?.editingId && !codes.length) return { valid: false, error: "请至少粘贴一个卡密", payload: null };
+    if (state.cardsEditor?.mode === "import" && !codes.length) return { valid: false, error: "请至少粘贴一个卡密", payload: null };
     return {
       valid: true,
       error: "",
-      payload: { name, note, codes: codes.map((code) => ({ code })) },
+      payload: { name, note, pool_id: $("#cardsPoolSelect").value, expected_revision: state.cards?.revision || null,
+        pause_and_resume: Boolean($("#cardsPauseResume")?.checked), codes: codes.map((code) => ({ code })) },
     };
   }
 
@@ -4167,13 +4291,29 @@
       if (!accountContextMatches(context)) return;
       const pool = result?.pool;
       if (!pool) throw new ApiError("卡密池保存结果无效");
-      state.cards = { pool, stats: result?.stats || state.cards?.stats || null };
+      state.cards = result;
       state.cardsAccountKey = context.accountKey;
       renderCards();
       closeDialog("cardsEditorDialog");
-      showToast(collected.payload.codes.length ? "卡密已导入并保存" : "卡密池信息已保存");
+      if (result.worker) {
+        const bot = await accountScopedApi(context, "/api/bot/status").catch(() => null);
+        if (!accountContextMatches(context)) return;
+        if (bot) {
+          state.bot = bot;
+          renderAccount();
+          renderShopStatus();
+          renderOverview();
+          renderAutomation();
+        }
+      }
+      const message = result.worker?.code === "worker_resume_failed" ? "卡密已保存，自动客服未恢复，请到店铺页检查" : collected.payload.codes.length ? "卡密已导入并保存" : "卡密池信息已保存";
+      showToast(message, result.worker?.code ? "error" : "success");
     } catch (error) {
-      if (accountContextMatches(context)) formMessage("#cardsEditorMessage", error.message || "卡密保存失败");
+      if (accountContextMatches(context)) {
+        formMessage("#cardsEditorMessage", error.message || "卡密保存失败");
+        if (error.detail?.code === "worker_pause_required") $("#cardsPauseResumeGroup").hidden = false;
+        if (error.detail?.code === "cards_revision_conflict") await loadCards({ force: true }).catch(() => {});
+      }
     } finally {
       if (button._requestToken === requestToken) {
         delete button._requestToken;
@@ -4636,17 +4776,11 @@
     return base;
   }
 
-  function formatUptime(account) {
-    if (!account) return "--";
-    if (account.worker_state === "stopped" || account.metrics_state === "stopped") {
-      return "未运行";
-    }
-    if (account.uptime_seconds === null || account.uptime_seconds === undefined) {
-      return "--";
-    }
-    const sec = Math.floor(Number(account.uptime_seconds));
+  function formatElapsed(value, zero = "0秒") {
+    if (value === null || value === undefined) return "--";
+    const sec = Math.floor(Number(value));
     if (!Number.isFinite(sec) || sec < 0) return "--";
-    if (sec === 0) return "刚刚启动";
+    if (sec === 0) return zero;
     if (sec < 60) return sec + "秒";
     if (sec < 3600) {
       const m = Math.floor(sec / 60);
@@ -4661,6 +4795,30 @@
     const d = Math.floor(sec / 86400);
     const h = Math.floor((sec % 86400) / 3600);
     return h > 0 ? `${d}天${h}小时` : `${d}天`;
+  }
+
+  function formatUptime(account) {
+    if (!account) return "--";
+    if (account.worker_state === "stopped" || account.metrics_state === "stopped") return "未运行";
+    return formatElapsed(account.uptime_seconds, "刚刚启动");
+  }
+
+  function renderLifecycleCell(account) {
+    if (account.cumulative_uptime_seconds == null && account.reauthorization_count == null) return esc(formatUptime(account));
+    const cumulative = formatElapsed(account.cumulative_uptime_seconds);
+    const count = account.reauthorization_count;
+    const knownCount = Number.isInteger(count) && count >= 0;
+    const complete = account.authorization_history_complete === true;
+    const label = !knownCount ? "授权次数未知" : !complete ? `本版重授权 ${count} 次` : count === 0 ? "首次授权" : `第 ${count} 次重授权`;
+    const age = formatElapsed(account.authorization_age_seconds);
+    const issued = Number(account.authorized_at);
+    const authorized = Number.isFinite(issued) && issued > 0
+      ? new Date(issued * 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "时间未知";
+    const runtimeTitle = "累计已确认的 Worker 运行时间；停机不累计，重授权与重启不清零。当前进程：" + formatUptime(account) + "。升级前无法核对的进程历史未计入。";
+    const authTitle = (complete ? "成功重授权次数；失败、重复提交与自动续期不计数。" : "自 v0.5.0 起记录，旧版历史次数未统计。")
+      + "本次授权：" + authorized + "（北京时间），已授权 " + age + "。";
+    return '<strong class="resource-total-uptime" title="' + esc(runtimeTitle) + '">' + esc(cumulative) + '</strong>'
+      + '<span class="resource-authorization-count" title="' + esc(authTitle) + '">' + esc(label) + '</span>';
   }
 
   function formatWorkerStatusBadge(account) {
@@ -4790,7 +4948,7 @@
         '<td><strong class="resource-mem-val">' + esc(formatMemoryBytes(account.rss_bytes)) + '</strong></td>' +
         '<td>' + esc(formatMemoryLimitCell(account)) + '</td>' +
         '<td>' + formatNextStartupMemoryCell(account) + '</td>' +
-        '<td class="resource-uptime-cell">' + esc(formatUptime(account)) + '</td>' +
+        '<td class="resource-uptime-cell">' + renderLifecycleCell(account) + '</td>' +
         '</tr>';
     }).join("");
     renderResourcesMessages();
@@ -4825,7 +4983,7 @@
         '<td><strong class="resource-mem-val">' + esc(formatMemoryBytes(account.rss_bytes)) + '</strong></td>' +
         '<td>' + esc(formatMemoryLimitCell(account)) + '</td>' +
         '<td>' + formatNextStartupMemoryCell(account) + '</td>' +
-        '<td class="resource-uptime-cell">' + esc(formatUptime(account)) + '</td>' +
+        '<td class="resource-uptime-cell">' + renderLifecycleCell(account) + '</td>' +
         '</tr>';
     }).join("");
     renderResourcesMessages();
@@ -7507,6 +7665,7 @@
     if (updateSnapshotCapabilities(state.version, next)) session.docs.badgeLoaded = true;
     renderVersionBadge();
     renderPlatformUpdate();
+    if (!$("#workspace").hidden && state.releaseNotice.checkedVersion !== current.version) void loadReleaseNotice();
   }
 
   async function loadVersionInfo({ force = false } = {}) {
@@ -7544,6 +7703,152 @@
         renderVersionBadge();
         scheduleVersionCacheRefresh(session);
       }
+    }
+  }
+
+  function newReleaseNoticeState() {
+    return { username: "", data: null, checkedVersion: "", readRevision: 0, loading: null, readController: null, ackController: null, busy: false, previousFocus: null };
+  }
+
+  function releaseNoticeMatches(notice) {
+    return state.releaseNotice === notice && Boolean(state.me) && notice.username === state.me.username;
+  }
+
+  function resetReleaseNotice() {
+    const previous = state.releaseNotice;
+    previous?.readController?.abort();
+    previous?.ackController?.abort();
+    state.releaseNotice = newReleaseNoticeState();
+    closeDialog("releaseNoticeDialog");
+    text("#releaseNoticeMessage", "");
+    text("#releaseNoticeCopyStatus", "");
+    setBusy($("#acknowledgeReleaseNotice"), false);
+  }
+
+  function renderReleaseNotice() {
+    const notice = state.releaseNotice;
+    const data = notice.data;
+    const dialog = $("#releaseNoticeDialog");
+    if (!dialog || !releaseNoticeMatches(notice) || $("#workspace").hidden || !data) return;
+    if (data.acknowledged === true) {
+      if (dialog.open) closeDialog("releaseNoticeDialog");
+      return;
+    }
+    text("#releaseNoticeTitle", data.product_name || "闲鱼多店铺助手");
+    text("#releaseNoticeVersion", "v" + data.version);
+    const allowedIcons = new Set(["wifi", "shield-check", "layers", "clock", "store", "package-check"]);
+    const highlights = Array.isArray(data.highlights) ? data.highlights.slice(0, 6) : [];
+    $("#releaseNoticeHighlights").innerHTML = highlights.map(item => {
+      const icon = allowedIcons.has(item.icon) ? item.icon : "circle-check";
+      return '<li class="release-notice-highlight"><span class="release-notice-highlight-icon"><svg class="icon" aria-hidden="true"><use href="' + ICONS + icon + '"></use></svg></span><div><strong>'
+        + esc(item.title || "更新内容") + '</strong><p>' + esc(item.description || "") + '</p></div></li>';
+    }).join("");
+    $("#releaseNoticeNotes").hidden = highlights.length > 0;
+    text("#releaseNoticeNotes", highlights.length ? "" : data.notes || "暂无本次版本的更新记录");
+    const community = data.community || {};
+    text("#releaseNoticeGroupName", community.group_name || "电子商务交流群");
+    text("#releaseNoticeQQ", community.qq_group || "1125134674");
+    text("#releaseNoticeWechat", community.wechat_public_id || "tswawa9595");
+    setBusy($("#acknowledgeReleaseNotice"), notice.busy);
+    if (dialog.open || document.querySelector('dialog[open]:not(#releaseNoticeDialog)')) return;
+    notice.previousFocus = document.activeElement;
+    openDialog("releaseNoticeDialog");
+    $("#releaseNoticeTitle").focus({ preventScroll: true });
+  }
+
+  function loadReleaseNotice({ force = false } = {}) {
+    if (!state.me || $("#workspace").hidden || document.hidden) return Promise.resolve(null);
+    let notice = state.releaseNotice;
+    if (notice.username && notice.username !== state.me.username) {
+      resetReleaseNotice();
+      notice = state.releaseNotice;
+    }
+    notice.username = state.me.username;
+    if (notice.loading) return notice.loading;
+    if (!force && notice.data && notice.checkedVersion === state.version?.version) {
+      renderReleaseNotice();
+      return Promise.resolve(notice.data);
+    }
+    const controller = new AbortController();
+    const readRevision = ++notice.readRevision;
+    notice.readController = controller;
+    notice.loading = (async () => {
+      try {
+        const data = await api("/api/version/notice", { signal: controller.signal, timeoutMs: 12000, suppressSessionReset: true });
+        if (!releaseNoticeMatches(notice) || readRevision !== notice.readRevision) return null;
+        if (!data || !parseSemVer(data.version) || typeof data.acknowledged !== "boolean") throw new ApiError("更新提示返回无效，请稍后重试");
+        notice.data = data;
+        notice.checkedVersion = data.version;
+        renderReleaseNotice();
+        return data;
+      } catch (error) {
+        if (releaseNoticeMatches(notice) && error.code !== "request_cancelled") {
+          if (error.status === 401) clearSession(false);
+          else showToast(error.message || "更新提示暂时无法读取", "warning");
+        }
+        return null;
+      } finally {
+        if (releaseNoticeMatches(notice)) { notice.loading = null; notice.readController = null; }
+      }
+    })();
+    return notice.loading;
+  }
+
+  let releaseNoticeChannel = null;
+
+  async function acknowledgeReleaseNotice() {
+    const notice = state.releaseNotice;
+    if (!releaseNoticeMatches(notice) || !notice.data || notice.data.acknowledged || notice.busy) return;
+    const version = notice.data.version;
+    notice.busy = true;
+    notice.ackController = new AbortController();
+    setBusy($("#acknowledgeReleaseNotice"), true);
+    text("#releaseNoticeMessage", "");
+    try {
+      const receipt = await api("/api/version/notice/acknowledge", { method: "POST", signal: notice.ackController.signal, timeoutMs: 12000, suppressSessionReset: true,
+        body: JSON.stringify({ version, acknowledged: true }) });
+      if (!releaseNoticeMatches(notice) || notice.data?.version !== version) return;
+      if (receipt?.acknowledged !== true || receipt.version !== version) throw new ApiError("确认未保存，请重试");
+      notice.readRevision += 1;
+      notice.data.acknowledged = true;
+      closeDialog("releaseNoticeDialog");
+      releaseNoticeChannel?.postMessage({ username: notice.username, version });
+      const previous = notice.previousFocus;
+      const target = previous?.isConnected && previous.getClientRects().length ? previous : $("#versionBadgeButton");
+      target?.focus({ preventScroll: true });
+    } catch (error) {
+      if (!releaseNoticeMatches(notice)) return;
+      if (error.status === 401) { clearSession(false); return; }
+      text("#releaseNoticeMessage", error.message || "确认未保存，请重试");
+      if (error.code === "release_notice_version_changed") await loadReleaseNotice({ force: true });
+    } finally {
+      if (releaseNoticeMatches(notice)) {
+        notice.busy = false;
+        notice.ackController = null;
+        setBusy($("#acknowledgeReleaseNotice"), false);
+      }
+    }
+  }
+
+  async function copyReleaseContact(button) {
+    const notice = state.releaseNotice;
+    const key = button.dataset.releaseCopy;
+    if (!releaseNoticeMatches(notice) || !["qq_group", "wechat_public_id"].includes(key)) return;
+    const value = String(notice.data?.community?.[key] || "").trim();
+    if (!value) return;
+    let copied = false;
+    try { await navigator.clipboard.writeText(value); copied = true; } catch {}
+    if (!copied) {
+      const input = document.createElement("textarea");
+      input.className = "clipboard-fallback-input";
+      input.value = value;
+      input.setAttribute("readonly", "");
+      $("#releaseNoticeDialog").appendChild(input);
+      try { input.select(); copied = document.execCommand("copy"); } catch {} finally { input.remove(); }
+    }
+    if (releaseNoticeMatches(notice)) {
+      text("#releaseNoticeCopyStatus", copied ? (key === "qq_group" ? "QQ群号已复制" : "公众号 ID 已复制") : "复制失败");
+      button.focus({ preventScroll: true });
     }
   }
 
@@ -8915,6 +9220,7 @@
     $("#authScreen").hidden = true;
     $("#workspace").hidden = false;
     showView(state.view || "home", true);
+    void loadReleaseNotice();
   }
 
   function isMobileSidebar() {
@@ -9914,6 +10220,22 @@
     $("#registerTab").addEventListener("click", () => setAuthMode("register"));
     $("#bootstrapTab").addEventListener("click", () => setAuthMode("bootstrap"));
     $("#authForm").addEventListener("submit", submitAuth);
+    $("#acknowledgeReleaseNotice").addEventListener("click", () => { void acknowledgeReleaseNotice(); });
+    $("#releaseNoticeDialog").addEventListener("cancel", event => event.preventDefault());
+    $("#releaseNoticeDialog").addEventListener("close", () => {
+      if (state.releaseNotice.data?.acknowledged === false) queueMicrotask(renderReleaseNotice);
+    });
+    document.addEventListener("close", () => queueMicrotask(renderReleaseNotice), true);
+    $$("[data-release-copy]").forEach(button => button.addEventListener("click", () => { void copyReleaseContact(button); }));
+    if (typeof BroadcastChannel === "function") {
+      releaseNoticeChannel = new BroadcastChannel("xianyu-saas.release-notice");
+      releaseNoticeChannel.addEventListener("message", event => {
+        if (state.me && event.data?.username === state.me.username && event.data?.version === state.releaseNotice.data?.version) void loadReleaseNotice({ force: true });
+      });
+    }
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && state.me && (!state.releaseNotice.data || state.releaseNotice.data.acknowledged === false)) void loadReleaseNotice({ force: true });
+    });
     $("#passwordChangeForm").addEventListener("submit", changeCurrentPassword);
     $("#platformSettingsForm").addEventListener("submit", savePlatformSettings);
     $("#resourceSettingsForm")?.addEventListener("submit", saveResourceSettings);
@@ -10078,6 +10400,20 @@
     });
     $("#headerLogoutButton").addEventListener("click", logout);
     $("#xianyuConnectButton").addEventListener("click", startXianyuLogin);
+    $("#keepXianyuLogin").addEventListener("click", () => { void confirmQrKeepLogin(true); });
+    $("#onceXianyuLogin").addEventListener("click", () => { void confirmQrKeepLogin(false); });
+    $("#connectExistingXianyuShop")?.addEventListener("click", () => {
+      const login = state.qrLogin;
+      if (login.status !== "identity_choice" || !login.targetAccountKey || login.operation) return;
+      login.destination = { target_account_key: login.targetAccountKey };
+      void completeQrLogin(login.generation);
+    });
+    $("#connectNewXianyuShop")?.addEventListener("click", () => {
+      const login = state.qrLogin;
+      if (login.status !== "identity_choice" || login.targetAccountKey || login.operation) return;
+      login.destination = { create_shop: true };
+      void completeQrLogin(login.generation);
+    });
     $("#refreshXianyuLogin").addEventListener("click", () => {
       const login = state.qrLogin;
       if (login.operation || login.polling || qrRemaining(login.retryAt)) return;
@@ -10436,9 +10772,19 @@
     $("#createTemplateButton").addEventListener("click", () => { void openTemplateEditor(); });
     $("#templatesEmptyAction").addEventListener("click", () => { void openTemplateEditor(); });
     $("#templateEditorForm").addEventListener("submit", saveTemplate);
-    $("#templateCardPoolSelect").addEventListener("change", (event) => {
-      const deliveryTypeInput = $("#templateDeliveryTypeInput");
-      if (deliveryTypeInput) deliveryTypeInput.value = event.currentTarget.value ? "redeem" : "pan";
+    $("#templateDeliveryTypeInput").addEventListener("change", () => {
+      renderTemplateTypeFields();
+      formMessage("#templateEditorMessage", "");
+    });
+    for (const selector of ["#templateCardPoolSelect", "#templatePanResourceSelect"]) {
+      $(selector).addEventListener("change", () => formMessage("#templateEditorMessage", ""));
+    }
+    $("#cardsPoolSelect").addEventListener("change", (event) => {
+      const pool = cardsPools().find((row) => String(row.id) === event.currentTarget.value);
+      if (!pool) return;
+      state.cardsEditor.editingId = String(pool.id);
+      $("#cardsPoolNameInput").value = pool.name || "";
+      $("#cardsNoteInput").value = pool.note || "";
     });
     $("#importCardsButton").addEventListener("click", () => openCardsEditor());
     $("#cardsEmptyAction").addEventListener("click", () => openCardsEditor());

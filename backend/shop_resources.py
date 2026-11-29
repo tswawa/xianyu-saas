@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import os
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -69,13 +70,14 @@ class ProcReader:
 
 class ShopResources:
     def __init__(self, db, settings, process_snapshot, identity_validator, *, reader=None,
-                 clock=time.monotonic, wall_clock=time.time, interval=5.0, monitor=None):
+                 clock=time.monotonic, wall_clock=time.time, interval=5.0, monitor=None, lifecycle=None):
         self.db, self.settings = db, settings
         self.process_snapshot, self.identity_validator = process_snapshot, identity_validator
         # Optional read-only projection of the account's login/reply/delivery
         # intent so the UI can distinguish "online but delivery-only" from
         # "online with AI replies" without guessing from the process alone.
         self.monitor = monitor
+        self.lifecycle = lifecycle
         self.reader = reader or ProcReader()
         self.clock, self.wall_clock = clock, wall_clock
         self.interval = max(1.0, float(interval))
@@ -141,9 +143,16 @@ class ShopResources:
             "pending_restart": None, "sampled_at": None, "message": "暂时无法采样"}
         monitor = self._monitor(uid, account["account_key"])
         result.update(monitor)
+        lifetime_sample = None
 
         def finalize():
             result["runtime_state"] = self._runtime_state(account, result, monitor)
+            if self.lifecycle is not None:
+                try:
+                    result.update(self.lifecycle(uid, account, result, lifetime_sample))
+                except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                    result.update(cumulative_uptime_seconds=None, reauthorization_count=None,
+                                  authorization_history_complete=False, authorized_at=None, authorization_age_seconds=None)
             return result
         try:
             first = self.process_snapshot(uid, account["account_key"])
@@ -177,6 +186,7 @@ class ShopResources:
                 if self._identity(second) != self._identity(first) or not self._current(uid, account):
                     raise SampleUnavailable("changed")
                 result.update(cached["metrics"])
+                lifetime_sample = {"pid": pid, "identity": fingerprint[-1]}
                 result["pending_restart"] = (result["memory_limit_bytes"] != configured_limit)
                 return finalize()
             point = self.reader.read(pid)
@@ -205,6 +215,7 @@ class ShopResources:
             self._cache[key] = {"fingerprint": fingerprint, "at": now,
                 "cpu_seconds": point["cpu_seconds"], "metrics": metrics}
             result.update(metrics, pending_restart=limit != configured_limit)
+            lifetime_sample = {"pid": pid, "identity": point["identity"]}
         except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError) as error:
             self._cache.pop(key, None)
             if isinstance(error, SampleUnavailable) and str(error) in {"invalid_identity", "changed"}:
