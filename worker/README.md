@@ -71,8 +71,8 @@ Worker 连接后定期读取平台待发货订单列表，补充发现停机或�
 Worker 统一由控制面调度，不作为独立服务对外分发或单独部署：
 - **整站统一部署**：系统整体通过根目录 `Dockerfile`（Docker Compose，推荐）或 Ubuntu 原生安装器（systemd 引导管理器）部署；控制面统一调度各店铺 Worker 的生命周期、配置与资源配额；
 - **历史单 Worker 模板清理**：早期仓库中的 `worker/Dockerfile`、`worker/docker-compose.yml`、`worker/.dockerignore` 与 `worker/systemd/xianyu-autoagent.service` 重复部署模板已清理移除，避免误导读者将其当成第三种独立客户端；
-- **内核机制依赖**：Worker 的多进程调度与资源限制依赖 Linux 内核接口（`fcntl` 文件锁、`/proc` 资源统计、`pidfd` 进程控制、`setsid` 会话隔离与 `RLIMIT_AS` 地址空间限额）；
-- **平台支持**：Linux 环境原生支持；Windows 宿主机通过 Docker Desktop 搭配 WSL2 的 Linux 容器环境运行完整系统，不支持 Windows 原生直接运行全部服务。
+- **内核机制**：Linux 使用 `fcntl`、`/proc`、`pidfd`、会话隔离和地址空间限额；Windows 独立版使用原生 Job Object、进程句柄和本机目录权限。
+- **平台支持**：Linux 支持 Docker 与原生安装；Windows 可使用根目录的[本机独立版启动器](../docs/WINDOWS_DESKTOP.md)，由其统一启动 API、任务调度和 Worker，也可继续使用 Docker Desktop + WSL2。
 
 ## 本地调试与测试
 

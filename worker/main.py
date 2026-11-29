@@ -191,7 +191,11 @@ def load_private_json_file(path, expected_type, *, maximum_bytes=1024 * 1024):
         stat_result = os.fstat(descriptor)
         if not stat.S_ISREG(stat_result.st_mode):
             raise RuntimeError(f"运行态配置必须是普通文件: {os.path.basename(path)}")
-        if stat.S_IMODE(stat_result.st_mode) != 0o600:
+        private = stat.S_IMODE(stat_result.st_mode) == 0o600
+        if os.name == 'nt':
+            from windows_runtime import private_file
+            private = private_file(path, stat_result)
+        if not private:
             raise RuntimeError(f"运行态配置权限必须是 0600: {os.path.basename(path)}")
         if stat_result.st_size > maximum_bytes:
             raise RuntimeError(f"运行态配置文件过大: {os.path.basename(path)}")
@@ -5367,6 +5371,12 @@ def validate_runtime_env(automation_mode=None):
 
 
 if __name__ == '__main__':
+    if os.name == 'nt':
+        import _thread
+        from windows_runtime import wait_worker_gate, watch_stop, register_process
+        wait_worker_gate()
+        _desktop_stop_event = watch_stop(_thread.interrupt_main)
+        register_process()
     # 加载环境变量
     local_env = os.path.join(BASE_DIR, ".env")
     if os.path.exists(local_env):

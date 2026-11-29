@@ -54,7 +54,7 @@ ACCESS_RECONCILE_SECONDS = max(
     1.0,
     min(float(os.environ.get("SAAS_ACCESS_RECONCILE_SECONDS", "1")), 60.0),
 )
-PLATFORM_AI_BASE_URL = "http://127.0.0.1:8096/internal/v1"
+PLATFORM_AI_BASE_URL = os.environ.get("SAAS_WORKER_AI_PROXY_URL", "http://127.0.0.1:8096/internal/v1")
 AUTH_STATUS_FILE = "auth_status.json"
 AUTH_STATUS_CODES = {
     "ok",
@@ -265,6 +265,9 @@ def _pid_alive(pid: int) -> bool:
         return False
     if pid <= 1:
         return False
+    if os.name == "nt":
+        from windows_runtime import process_alive
+        return process_alive(pid)
     proc_state = Path("/proc") / str(pid) / "stat"
     try:
         # Linux reports zombies as ``Z``.  Treating one as alive would make a
@@ -283,7 +286,10 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _proc_start_time(pid: int) -> str | None:
-    """Return Linux ``/proc/<pid>/stat`` start-time identity (field 22)."""
+    """Return an OS process-creation identity, never a reusable PID alone."""
+    if os.name == "nt":
+        from windows_runtime import process_identity
+        return process_identity(pid)
     try:
         stat_line = (Path("/proc") / str(int(pid)) / "stat").read_text(encoding="utf-8")
     except (OSError, TypeError, ValueError):
@@ -296,6 +302,9 @@ def _proc_start_time(pid: int) -> str | None:
 
 
 def _proc_cmdline(pid: int) -> list[str]:
+    if os.name == "nt":
+        from windows_runtime import process_command
+        return process_command(pid)
     try:
         raw = (Path("/proc") / str(int(pid)) / "cmdline").read_bytes()
     except (OSError, TypeError, ValueError):
@@ -305,6 +314,8 @@ def _proc_cmdline(pid: int) -> list[str]:
 
 def _proc_tgid(pid: int) -> int | None:
     """Identify the process owning a Linux task ID, including non-leader threads."""
+    if os.name == "nt":
+        return int(pid)
     try:
         status = (Path("/proc") / str(int(pid)) / "status").read_text(encoding="utf-8")
         for line in status.splitlines():
@@ -334,6 +345,9 @@ def _expected_worker_pid(
         return False
     if not _pid_alive(pid):
         return False
+    if os.name == "nt":
+        from windows_runtime import expected_worker
+        return expected_worker(pid, BOT_PYTHON, BOT_MAIN, str(BOT_ROOT), tenant_dir(user_id, account_key))
     command = _proc_cmdline(pid)
     if len(command) < 2:
         return False
@@ -408,6 +422,27 @@ def adopt(
     start_time = _proc_start_time(pid)
     if not start_time:
         return False, "pid_mismatch"
+    if os.name == "nt":
+        from windows_runtime import ManagedProcess
+        try:
+            process = ManagedProcess(pid=pid, identity=start_time)
+        except (OSError, ProcessLookupError):
+            return False, "pid_mismatch"
+        with _lock:
+            key = _proc_key(user_id, account_key)
+            if is_running(user_id, account_key):
+                process.close()
+                return True, "already_running"
+            if not _expected_worker_pid(user_id, pid, account_key):
+                process.close()
+                return False, "pid_mismatch"
+            _procs[key] = process
+            _modes[key] = mode
+            _tokens.pop(key, None)
+            _log_files.pop(key, None)
+            _desired_running[key] = True
+            _generations[key] = _generations.get(key, 0) + 1
+            return True, "adopted"
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         return False, "pidfd_unavailable"
     try:
@@ -446,7 +481,23 @@ def terminate_pid(
     pid: int | None,
     account_key: str | None = DEFAULT_ACCOUNT_ID,
 ) -> tuple[bool, str]:
-    """Stop a verified orphan through a PID-stable Linux pidfd."""
+    """Stop a verified orphan using an OS handle bound to that process."""
+    if os.name == "nt":
+        from windows_runtime import ManagedProcess
+        if not pid or int(pid) == os.getpid():
+            return False, "pid_invalid"
+        if not _pid_alive(pid):
+            return True, "already_dead"
+        identity = _proc_start_time(pid)
+        if not identity or not _expected_worker_pid(user_id, pid, account_key):
+            return False, "pid_mismatch"
+        process = ManagedProcess(pid=pid, identity=identity)
+        try:
+            if not _expected_worker_pid(user_id, pid, account_key):
+                return False, "pid_mismatch"
+            return _terminate_process(process)
+        finally:
+            process.close()
     try:
         pid = int(pid)
     except (TypeError, ValueError):
@@ -1070,7 +1121,7 @@ def _terminate_process(proc) -> tuple[bool, str]:
             if not identity_matches():
                 return True, "already_dead"
             if signal_sender is not None:
-                if signal_sender(signal.SIGKILL) is False:
+                if signal_sender(getattr(signal, "SIGKILL", 9)) is False:
                     return False, "stop_failed"
             else:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
@@ -1100,15 +1151,21 @@ def _spawn_process(user_id: int, mode: str, key: tuple[int, str], limits):
     log_file = None
     try:
         log_file = open(log_path, "a", encoding="utf-8")
-        proc = subprocess.Popen(
-            [BOT_PYTHON, BOT_MAIN],
-            env=_env_for(user_id, token, mode, account_key),
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            cwd=str(BOT_ROOT),
-            preexec_fn=_limit(limits["worker_memory_mib"]),
-            start_new_session=True,
-        )
+        if os.name == "nt":
+            from windows_runtime import spawn_worker
+            command = [BOT_PYTHON, "--worker"] if os.environ.get("SAAS_DESKTOP_FROZEN") == "1" else [BOT_PYTHON, BOT_MAIN]
+            proc = spawn_worker(command, env=_env_for(user_id, token, mode, account_key),
+                cwd=str(BOT_ROOT), log=log_file, memory_mib=limits["worker_memory_mib"])
+        else:
+            proc = subprocess.Popen(
+                [BOT_PYTHON, BOT_MAIN],
+                env=_env_for(user_id, token, mode, account_key),
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                cwd=str(BOT_ROOT),
+                preexec_fn=_limit(limits["worker_memory_mib"]),
+                start_new_session=True,
+            )
         proc._saas_resource_limits = dict(limits)
     except Exception:
         _close_file(log_file)

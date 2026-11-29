@@ -261,23 +261,46 @@ def _manual_image_is_active(con, name: str) -> bool:
     return False
 
 
+def _open_directory(root, flags):
+    if os.name == "nt":
+        from windows_runtime import Directory
+        return Directory(root)
+    return os.open(root, flags)
+
+
+def _directory_stat(directory, name):
+    return directory.stat(name) if os.name == "nt" else os.stat(name, dir_fd=directory, follow_symlinks=False)
+
+
+def _directory_open(directory, name, flags):
+    return directory.open(name, flags) if os.name == "nt" else os.open(name, flags, dir_fd=directory)
+
+
+def _directory_unlink(directory, name):
+    return directory.unlink(name) if os.name == "nt" else os.unlink(name, dir_fd=directory)
+
+
+def _directory_close(directory):
+    return directory.close() if os.name == "nt" else os.close(directory)
+
+
 def _unlink_manual_image_at(root: str, name: str) -> bool:
     name = _manual_image_filename(name)
     if not name:
         return False
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    root_fd = os.open(root, flags)
+    root_fd = _open_directory(root, flags)
     try:
         try:
-            file_stat = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            file_stat = _directory_stat(root_fd, name)
         except FileNotFoundError:
             return False
         if not stat.S_ISREG(file_stat.st_mode):
             return False
-        os.unlink(name, dir_fd=root_fd)
+        _directory_unlink(root_fd, name)
         return True
     finally:
-        os.close(root_fd)
+        _directory_close(root_fd)
 
 
 def manual_image_delete_status(
@@ -510,7 +533,7 @@ def _validate_manual_reply_media(user_id: int, account_key: str, media):
         return []
     try:
         root = os.path.realpath(_account_root(user_id, account_key))
-        root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        root_fd = _open_directory(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     except OSError as error:
         raise ManualReplyQueueError("invalid_media", "图片已失效，请重新选择") from error
     try:
@@ -518,7 +541,7 @@ def _validate_manual_reply_media(user_id: int, account_key: str, media):
             name = item["path"]
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
             try:
-                descriptor = os.open(name, flags, dir_fd=root_fd)
+                descriptor = _directory_open(root_fd, name, flags)
                 try:
                     file_stat = os.fstat(descriptor)
                     if (
@@ -549,7 +572,7 @@ def _validate_manual_reply_media(user_id: int, account_key: str, media):
                 raise ManualReplyQueueError("invalid_media", "图片已失效，请重新选择")
             item["mime"] = detected_mime
     finally:
-        os.close(root_fd)
+        _directory_close(root_fd)
     return clean_media
 
 

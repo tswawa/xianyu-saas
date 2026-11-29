@@ -66,7 +66,11 @@ def _read_private_json(path, *, maximum_bytes=256 * 1024):
     try:
         descriptor = os.open(path, flags)
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+        private = stat.S_IMODE(info.st_mode) == 0o600
+        if os.name == "nt":
+            from windows_runtime import private_file
+            private = private_file(path, info)
+        if not stat.S_ISREG(info.st_mode) or not private:
             raise AIRuntimeFormatError("legacy AI runtime file must be a private regular file")
         if info.st_size > maximum_bytes:
             raise AIRuntimeFormatError("legacy AI runtime file is too large")

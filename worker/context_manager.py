@@ -623,7 +623,11 @@ class ChatContextManager:
         if hasattr(os, "O_NOFOLLOW"):
             root_flags |= os.O_NOFOLLOW
         try:
-            root_fd = os.open(root, root_flags)
+            if os.name == "nt":
+                from windows_runtime import Directory
+                root_fd = Directory(root)
+            else:
+                root_fd = os.open(root, root_flags)
         except OSError:
             return "unavailable"
         conn = None
@@ -637,7 +641,7 @@ class ChatContextManager:
                 conn.rollback()
                 return "active"
             try:
-                current_stat = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                current_stat = root_fd.stat(name) if os.name == "nt" else os.stat(name, dir_fd=root_fd, follow_symlinks=False)
             except FileNotFoundError:
                 conn.commit()
                 return "not_found"
@@ -647,7 +651,7 @@ class ChatContextManager:
             file_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
             if hasattr(os, "O_NOFOLLOW"):
                 file_flags |= os.O_NOFOLLOW
-            descriptor = os.open(name, file_flags, dir_fd=root_fd)
+            descriptor = root_fd.open(name, file_flags) if os.name == "nt" else os.open(name, file_flags, dir_fd=root_fd)
             file_stat = os.fstat(descriptor)
             if (
                 not stat.S_ISREG(file_stat.st_mode)
@@ -658,7 +662,10 @@ class ChatContextManager:
                 return "invalid"
             os.close(descriptor)
             descriptor = None
-            os.unlink(name, dir_fd=root_fd)
+            if os.name == "nt":
+                root_fd.unlink(name)
+            else:
+                os.unlink(name, dir_fd=root_fd)
             conn.commit()
             return "deleted"
         except FileNotFoundError:
@@ -674,7 +681,10 @@ class ChatContextManager:
                 os.close(descriptor)
             if conn is not None:
                 conn.close()
-            os.close(root_fd)
+            if os.name == "nt":
+                root_fd.close()
+            else:
+                os.close(root_fd)
 
     def completed_manual_reply_image_cleanup_batch(self, before_id=0, limit=16):
         """Return one bounded, conservative batch of completed private images."""

@@ -7,7 +7,6 @@ optional nginx deployment contract and loopback-only internal endpoints.
 from __future__ import annotations
 
 import atexit
-import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -22,6 +21,12 @@ import stat
 import threading
 import time
 import uuid
+
+if os.name == "nt":
+    import windows_runtime as fcntl
+else:
+    import fcntl
+
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -136,7 +141,7 @@ import bot_manager as worker_manager
 logger = logging.getLogger("xianyu-saas-api")
 
 ADMIN_TOKEN = os.environ.get("SAAS_ADMIN_TOKEN", "")
-SESSION_COOKIE = "xianyu_saas_session"
+SESSION_COOKIE = "xianyu_saas_desktop_session" if os.environ.get("SAAS_DEPLOYMENT_MODE") == "desktop" else "xianyu_saas_session"
 COOKIE_PATH = "/xianyu-saas/"
 COOKIE_SECURE = os.environ.get("SAAS_COOKIE_SECURE", "1").strip().lower() not in {"0", "false", "no"}
 PASSWORD_MIN_LENGTH = 12
@@ -351,7 +356,8 @@ def _acquire_api_process_lock():
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     descriptor = os.open(lock_path, flags, 0o600)
-    os.fchmod(descriptor, 0o600)
+    if os.name != "nt":
+        os.fchmod(descriptor, 0o600)
     lock_file = os.fdopen(descriptor, "r+", encoding="utf-8")
     try:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -941,7 +947,10 @@ async def security_headers(request: Request, call_next):
 @app.get("/api/health")
 @app.get("/health", include_in_schema=False)
 def health():
-    return {"ok": True, "service": "xianyu-saas-api"}
+    result = {"ok": True, "service": "xianyu-saas-api"}
+    if os.environ.get("SAAS_DEPLOYMENT_MODE") == "desktop":
+        result["desktop_instance"] = os.environ.get("SAAS_DESKTOP_INSTANCE", "")
+    return result
 
 
 @app.get("/api/ready")

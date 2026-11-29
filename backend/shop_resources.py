@@ -20,6 +20,10 @@ class SampleUnavailable(ValueError):
 class ProcReader:
     def __init__(self, root="/proc"):
         self.root = Path(root)
+        self.windows = None
+        if os.name == "nt" and str(root) == "/proc":
+            from windows_runtime import ProcReader as WindowsProcReader
+            self.windows = WindowsProcReader()
 
     @staticmethod
     def _text(path):
@@ -46,9 +50,13 @@ class ProcReader:
         return result
 
     def identity(self, pid):
+        if self.windows is not None:
+            return self.windows.identity(pid)
         return str(self._stat(pid)["start_ticks"])
 
     def read(self, pid):
+        if self.windows is not None:
+            return self.windows.read(pid)
         value = self._stat(pid)
         hz, page_size = os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE")
         uptime = float(self._text(self.root / "uptime").split()[0])

@@ -144,8 +144,13 @@ AI 客服与规则客服分别控制启停。规则开启时先匹配关键词�
 | Docker（推荐） | [源码安装包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.0/xianyu-saas-0.5.0-source.zip) |
 | Ubuntu x86_64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.0/xianyu-saas-0.5.0-linux-x86_64) |
 | Ubuntu ARM64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.0/xianyu-saas-0.5.0-linux-aarch64) |
+| Windows x64（本机独立预览） | [源码构建与使用](docs/WINDOWS_DESKTOP.md) |
 
 安装请使用上表文件。其他清单与签名由程序处理；GitHub 自动生成的 “Source code” 归档不是这里的源码安装包。
+
+### Windows 本机独立版
+
+双击 `XianyuSaaS.exe` 即可在本机启动 API、任务调度与 Worker，并打开原工作台。无需 Docker、WSL 或另外安装 Python；关闭浏览器后可继续在托盘运行。当前提供源码构建预览，见 [Windows 独立版](docs/WINDOWS_DESKTOP.md)。
 
 ### Docker
 

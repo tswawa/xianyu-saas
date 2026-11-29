@@ -143,7 +143,7 @@ def _private_directory(path: Path) -> None:
         info = os.lstat(path)
     except FileNotFoundError:
         raise AccountStorageError(f"storage directory disappeared: {path}") from None
-    if stat.S_ISLNK(info.st_mode):
+    if stat.S_ISLNK(info.st_mode) or (os.name == "nt" and getattr(info, "st_file_attributes", 0) & 0x400):
         raise AccountStorageError("storage path must not be a symlink")
     if not stat.S_ISDIR(info.st_mode):
         raise AccountStorageError("storage path is not a directory")
@@ -178,7 +178,7 @@ def _ensure_no_symlink_components(path: Path, root: Path) -> None:
             info = os.lstat(current)
         except FileNotFoundError:
             continue
-        if stat.S_ISLNK(info.st_mode):
+        if stat.S_ISLNK(info.st_mode) or (os.name == "nt" and getattr(info, "st_file_attributes", 0) & 0x400):
             raise AccountStorageError("storage path must not be a symlink")
 
 
@@ -279,7 +279,8 @@ class AccountStorage:
         )
         temporary = Path(temporary_name)
         try:
-            os.fchmod(descriptor, PRIVATE_FILE_MODE)
+            if os.name != "nt":
+                os.fchmod(descriptor, PRIVATE_FILE_MODE)
             with os.fdopen(descriptor, "wb") as stream:
                 descriptor = -1
                 stream.write(payload)
@@ -295,7 +296,10 @@ class AccountStorage:
             # ``mkstemp`` and fchmod already provide this mode; chmod after the
             # rename also covers unusual filesystems with a permissive umask.
             try:
-                os.chmod(target, PRIVATE_FILE_MODE, follow_symlinks=False)
+                if os.name == "nt":
+                    os.chmod(target, PRIVATE_FILE_MODE)
+                else:
+                    os.chmod(target, PRIVATE_FILE_MODE, follow_symlinks=False)
             except TypeError:  # pragma: no cover - compatibility fallback
                 os.chmod(target, PRIVATE_FILE_MODE)
             try:

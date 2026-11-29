@@ -11,7 +11,7 @@ from pathlib import Path
 
 # Must match package.json; image builds validate this before publication.
 VERSION = "0.5.0"
-ASSET_VERSION = "20261129-03"
+ASSET_VERSION = "20261129-04"
 RELEASE_CHANNEL = "release"
 # Same value promises bidirectional data compatibility for Docker updates.
 # Increment for breaking database, configuration or credential format changes.
@@ -77,6 +77,8 @@ def deployment_kind() -> str:
     configured = os.environ.get("SAAS_DEPLOYMENT_MODE", "source").strip().lower()
     if configured == "docker" or Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
         return "docker"
+    if configured == "desktop":
+        return "desktop"
     return "systemd" if configured == "systemd" else "source"
 
 

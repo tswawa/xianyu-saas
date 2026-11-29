@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -183,6 +184,9 @@ class LifecycleRecorder:
         self._thread = None
 
     def process_key(self, pid, identity):
+        if self.boot_id is None and os.name == "nt":
+            # Windows process identities already include absolute creation time.
+            self.boot_id = "windows"
         if self.boot_id is None:
             value = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
             if not re.fullmatch(r"[a-f0-9-]{36}", value):

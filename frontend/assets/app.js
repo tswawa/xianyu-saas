@@ -4,7 +4,7 @@
 
   const API_PREFIX = "/xianyu-saas";
   const QR_LOGIN_POLL_MS = 1500;
-  const ASSET_VERSION = "20261129-03";
+  const ASSET_VERSION = "20261129-04";
   const AI_TEXT_PLACEHOLDERS = new Set(["无", "暂无", "没有", "未填写", "待填写", "待补充", "占位", "n/a", "na", "none", "null", "todo", "tbd"]);
   const ICONS = API_PREFIX + "/assets/icons.svg?v=" + ASSET_VERSION + "#";
   // 旧版视图 key → 新版视图 key（历史会话/书签兜底）。
@@ -7419,7 +7419,7 @@
   const UPDATE_READ_TIMEOUT_MS = 15000;
   // Reader-facing copy is owned by AGY (.local/update-ui-copy.json).
   const UPDATE_UI_COPY = {
-    deployments: { docker_compose: "Docker Compose 容器部署", systemd: "systemd 服务部署", source: "源码手动部署", unknown: "未知部署方式" },
+    deployments: { docker_compose: "Docker Compose 容器部署", systemd: "systemd 服务部署", desktop: "Windows 本机独立版", source: "源码手动部署", unknown: "未知部署方式" },
     phases: {
       staged: "升级包已就绪", queued: "排队中", verifying_package: "校验升级包与签名", building: "构建新镜像", preflighting: "升级预检",
       preparing: "准备运行环境", stopping: "停止旧服务", backing_up: "备份运行时数据", switching: "切换新版本服务", verifying: "验证服务健康与数据库",
@@ -7427,7 +7427,7 @@
     },
     messages: {
       loading: "正在获取版本与更新状态...", unchecked: "尚未检查更新", no_update: "当前已是最新版本，无需更新",
-      updater_missing: "未检测到独立更新器，请参考文档为当前环境安装并启动更新组件", source_manual: "源码部署不支持网页自动升级，请拉取最新代码手动构建",
+      updater_missing: "未检测到独立更新器，请参考文档为当前环境安装并启动更新组件", source_manual: "源码部署不支持网页自动升级，请拉取最新代码手动构建", desktop_manual: "Windows 独立版更新：退出托盘程序后替换 EXE，原数据保留",
       readiness_unknown: "当前环境暂不具备网页更新条件，具体原因未识别，请参考部署文档或联系维护者",
       preparing: "正在连接更新源…", confirm_password: "更新包已准备好，请输入管理员密码", risk_required: "请确认已了解更新时会短暂重启",
       reconnecting: "正在重启，等待服务恢复…", completed: "更新完成，刷新页面即可使用", restored: "更新未完成，已恢复上一版本",
@@ -7880,7 +7880,7 @@
     text("#updateDeployment", UPDATE_UI_COPY.deployments[caps.deployment === "docker" ? "docker_compose" : caps.deployment] || UPDATE_UI_COPY.deployments.unknown);
     text("#updateReleaseNotes", updateReleaseSummary(session.stage?.release_notes || check.release_notes || state.version?.release_notes));
     let readiness = !session.docs.badgeLoaded ? UPDATE_UI_COPY.messages.loading : !updateActionAllowed("apply")
-      ? (caps.deployment === "source" ? UPDATE_UI_COPY.messages.source_manual : updateErrorMessage({ code: caps.reason || caps.error_code }, "readiness_unknown"))
+      ? (caps.deployment === "desktop" ? UPDATE_UI_COPY.messages.desktop_manual : caps.deployment === "source" ? UPDATE_UI_COPY.messages.source_manual : updateErrorMessage({ code: caps.reason || caps.error_code }, "readiness_unknown"))
       : target ? "" : check.status === "current" ? UPDATE_UI_COPY.messages.no_update : UPDATE_UI_COPY.messages.unchecked;
     const probe = state.versionUpdate?.update_probe || state.version?.update_probe;
     if (probe?.state === "error") readiness = updateErrorMessage(probe, "probe_failed");

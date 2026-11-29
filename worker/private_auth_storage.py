@@ -138,11 +138,12 @@ class PrivateAuthStorage:
                 os.fsync(stream.fileno())
             os.replace(temporary, target)
             os.chmod(target, 0o600)
-            directory = os.open(self.state_dir, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            if os.name != "nt":
+                directory = os.open(self.state_dir, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
         finally:
             try:
                 os.unlink(temporary)
@@ -160,7 +161,11 @@ class PrivateAuthStorage:
             file_stat = os.fstat(descriptor)
             if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_size > maximum_bytes:
                 raise RuntimeError("private auth file is invalid")
-            if require_private and stat.S_IMODE(file_stat.st_mode) != 0o600:
+            private = stat.S_IMODE(file_stat.st_mode) == 0o600
+            if require_private and os.name == "nt":
+                from windows_runtime import private_file
+                private = private_file(path, file_stat)
+            if require_private and not private:
                 raise RuntimeError("private auth file mode is invalid")
             with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
                 descriptor = None
@@ -258,11 +263,12 @@ class PrivateAuthStorage:
                 os.fsync(handle.fileno())
             os.replace(temporary_path, self.short_cookie_path)
             os.chmod(self.short_cookie_path, 0o600)
-            directory_descriptor = os.open(self.state_dir, os.O_RDONLY)
-            try:
-                os.fsync(directory_descriptor)
-            finally:
-                os.close(directory_descriptor)
+            if os.name != "nt":
+                directory_descriptor = os.open(self.state_dir, os.O_RDONLY)
+                try:
+                    os.fsync(directory_descriptor)
+                finally:
+                    os.close(directory_descriptor)
         finally:
             if descriptor is not None:
                 os.close(descriptor)

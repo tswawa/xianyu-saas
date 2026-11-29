@@ -395,11 +395,11 @@ def ensure_development_master_key(path: Path, tenants_root: Path) -> str:
             raise AIServiceError("credential_store_unavailable", 503) from exc
         try:
             metadata = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(metadata.st_mode)
-                or metadata.st_uid != os.getuid()
-                or stat.S_IMODE(metadata.st_mode) & 0o077
-            ):
+            private = metadata.st_uid == getattr(os, "getuid", lambda: -1)() and not stat.S_IMODE(metadata.st_mode) & 0o077
+            if os.name == "nt":
+                from windows_runtime import private_file
+                private = private_file(key_path, metadata)
+            if not stat.S_ISREG(metadata.st_mode) or not private:
                 raise AIServiceError("credential_store_unavailable", 503)
             raw = os.read(descriptor, 257)
             if len(raw) > 256:
