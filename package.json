@@ -49,7 +49,7 @@
     "test:lifecycle": "backend/.venv/bin/python tests/shop-lifecycle-contract.py && backend/.venv/bin/python tests/shop-lifecycle-api-contract.py && SAAS_UI_SCOPE=shop-lifecycle node tests/ui-check.mjs",
     "test:identity": "backend/.venv/bin/python tests/shop-identity-contract.py && backend/.venv/bin/python tests/shop-identity-concurrency-contract.py && backend/.venv/bin/python tests/shop-binding-api-contract.py && backend/.venv/bin/python tests/shop-binding-lease-contract.py",
     "test:notice": "backend/.venv/bin/python tests/release-notice-api-contract.py && SAAS_UI_SCOPE=release-notice node tests/ui-check.mjs",
-    "test:login-transport": "backend/.venv/bin/python tests/login-transport-contract.py && backend/.venv/bin/python tests/login-renewal-contract.py && backend/.venv/bin/python tests/browser-session-contract.py",
+    "test:login-transport": "backend/.venv/bin/python tests/login-transport-contract.py && worker/.venv/bin/python tests/login-renewal-contract.py && backend/.venv/bin/python tests/browser-session-contract.py",
     "test:card-pools": "backend/.venv/bin/python tests/card-pools-contract.py && backend/.venv/bin/python tests/cards-fulfillment-api-contract.py && SAAS_UI_SCOPE=cards-fulfillment node tests/ui-check.mjs",
     "test:desktop-100": "SAAS_UI_SCOPE=desktop-100 node tests/ui-check.mjs",
     "test:syntax": "python3 -m py_compile backend/*.py backend/auth_browser/*.py tests/*.py deploy/manager/*.py deploy/updater/updater.py scripts/build-release.py scripts/build-standalone.py scripts/verify-public-release.py worker/*.py worker/utils/*.py worker/scripts/*.py worker/tests/*.py && node --check frontend/assets/app.js && node --check scripts/dev-server.mjs && node --check tests/ui-check.mjs"
