@@ -90,6 +90,10 @@ const documentStub = {
   contains() { return false; },
 };
 
+// This unit harness never bootstraps the workspace. Match its initial hidden
+// markup so release announcements stay in their dedicated browser contracts.
+elementFor("#workspace").hidden = true;
+
 const windowStub = {
   addEventListener() {},
   removeEventListener() {},
