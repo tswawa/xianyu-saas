@@ -173,6 +173,19 @@ class LocalServer:
         return process
 
     def start(self):
+        import win32event
+        mutex = win32event.CreateMutex(None, False, "Local\\XianyuSaaS-port-startup")
+        acquired = win32event.WaitForSingleObject(mutex, 60_000)
+        if acquired not in {win32event.WAIT_OBJECT_0, win32event.WAIT_ABANDONED}:
+            mutex.Close()
+            raise RuntimeError("another local server is still starting")
+        try:
+            return self._start()
+        finally:
+            win32event.ReleaseMutex(mutex)
+            mutex.Close()
+
+    def _start(self):
         from windows_runtime import create_job, process_identity, watch_stop
         self._configuration()
         self.job = create_job()
