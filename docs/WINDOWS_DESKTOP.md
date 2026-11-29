@@ -1,19 +1,19 @@
 # Windows 本机独立版
 
-Windows 10 / 11 64 位。EXE 内置 API、任务调度与 Worker，业务在本机运行，不依赖云服务器、Docker、WSL、Node 或另外安装 Python。
+支持 Windows 10 / 11 x64。本机运行完整工作台、任务调度和店铺 Worker，不需要 Python、Docker、WSL 或云服务器。
 
-## 使用
+## 启动
 
-1. 双击 `XianyuSaaS.exe`，程序自动启动本地服务并在默认浏览器打开原工作台。
-2. 首次使用时，在页面创建自己的管理员账号，然后扫码接入店铺。
-3. 关闭浏览器页面不停止自动客服。程序驻留系统托盘，可从托盘重新打开工作台；选择“退出”才关闭本机服务和 Worker。
-4. 同一个数据目录只启动一个实例，再次双击会打开已有工作台。
+1. 下载并解压 `xianyu-saas-0.5.1-windows-x86_64.zip`。
+2. 双击 `Start-XianyuSaaS.cmd`，程序自动放入 `%LOCALAPPDATA%\Programs\XianyuSaaS`，创建桌面快捷方式并打开原工作台。
+3. 首次使用时创建本机管理员账号，再扫码接入闲鱼店铺。
+4. 后续可从桌面的 `XianyuSaaS` 快捷方式启动。
 
-当前为本机构建预览，尚未作为 GitHub 正式 Windows 安装包发布。EXE 未做 Windows Authenticode 代码签名；网页自动安装更新暂不用于 Windows，更新时退出托盘程序并替换 EXE 即可。
+关闭网页不停止客服和发货。程序驻留系统托盘，可重新打开工作台或选择“退出”。同一数据目录只运行一个实例，重复启动会打开已有工作台。
 
-## 数据位置
+## 数据与更新
 
-程序、数据库与个人资料分开放置。EXE 可放在普通可写目录，用户数据默认保存在：
+本机工作台默认使用 `http://127.0.0.1:8097/xianyu-saas/`，端口占用时自动选择可用端口。业务数据独立保存在：
 
 ```text
 %LOCALAPPDATA%\XianyuSaaS\
@@ -24,9 +24,9 @@ Windows 10 / 11 64 位。EXE 内置 API、任务调度与 Worker，业务在本�
   logs\
 ```
 
-更换 EXE 不会替换该目录。数据迁移时完整保留目录，包括 `ai-master-key`，它用于读取已经保存的加密模型连接。
+更换程序不会替换这个目录。更新时从托盘退出，解压新包并再次运行启动脚本。迁移到另一台电脑时完整保留数据目录，包括用于读取已保存模型连接的 `ai-master-key`。
 
-本地工作台默认使用 `http://127.0.0.1:8097/xianyu-saas/`，端口占用时自动选择可用端口并保存偏好。桌面版使用独立的登录 Cookie，避免与同一浏览器中的云端隧道会话混用。
+Windows 本机版与云端使用独立会话。本机首次接入店铺需要扫码，不会自动导入云端凭据。
 
 ## 源码构建
 
@@ -38,22 +38,14 @@ py -3.12 -m venv .venv-windows
 .\.venv-windows\Scripts\python.exe scripts\build-windows.py --output dist\windows
 ```
 
-生成的单文件程序位于 `dist\windows\app\XianyuSaaS.exe`，同目录外的 `build-result.json` 记录构建提交、工作副本状态和文件哈希。源码与图标明确选入，用户数据库、Cookie、库存文件、环境文件和私钥不作为构建输入。
+EXE 位于 `dist\windows\app\XianyuSaaS.exe`。正式 Windows ZIP 同时携带启动脚本、许可与构建元信息，文件哈希由版本签名清单覆盖。Windows Authenticode 代码签名尚未接入。
 
 ## 验证
 
 ```powershell
 .\.venv-windows\Scripts\python.exe tests\windows-runtime-contract.py
 .\.venv-windows\Scripts\python.exe tests\windows-standalone-contract.py --executable dist\windows\app\XianyuSaaS.exe
-.\.venv-windows\Scripts\python.exe tests\windows-standalone-contract.py --executable dist\windows\app\XianyuSaaS.exe --tray
 .\dist\windows\app\XianyuSaaS.exe --check-runtime --diagnostics-output runtime-check.json
 ```
 
-测试使用独立临时目录与合成账号，不复用日常店铺数据。运行依赖检查只导入 Worker、初始化本地 SDK 与二维码渲染，不连接真实闲鱼账户。
-
-## 运行差异
-
-- Windows 使用原生 Job Object 管理进程树与单 Worker 内存上限，使用实际业务进程的创建时刻识别实例。
-- 文件保护使用用户目录 DACL，而不是把 POSIX 的 `0600` 当作 Windows 文件权限。
-- Linux 保留原来的 `fcntl`、`pidfd`、`/proc` 与服务管理路径。
-- 闲鱼登录、自动续期、消息处理、发货与店铺数据隔离沿用原业务代码，不修改平台请求节奏。
+测试使用独立临时目录和合成账号。运行依赖检查只导入 Worker、初始化本地 SDK 与二维码渲染，不连接真实闲鱼账户。

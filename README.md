@@ -137,27 +137,27 @@ AI 客服与规则客服分别控制启停。规则开启时先匹配关键词�
 
 ## 安装
 
-当前正式版为 **[0.5.0](https://github.com/tswawa/xianyu-saas/releases/tag/v0.5.0)**。选择一种部署方式即可。后续维护以 0.4.6 为起点，旧版请升级后使用。
+当前正式版为 **[0.5.1](https://github.com/tswawa/xianyu-saas/releases/tag/v0.5.1)**。选择一种部署方式即可。后续维护以 0.4.6 为起点，旧版请升级后使用。
 
 | 部署方式 | 下载 |
 | --- | --- |
-| Docker（推荐） | [源码安装包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.0/xianyu-saas-0.5.0-source.zip) |
-| Ubuntu x86_64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.0/xianyu-saas-0.5.0-linux-x86_64) |
-| Ubuntu ARM64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.0/xianyu-saas-0.5.0-linux-aarch64) |
-| Windows x64（本机独立预览） | [源码构建与使用](docs/WINDOWS_DESKTOP.md) |
+| Docker（推荐） | [源码安装包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.1/xianyu-saas-0.5.1-source.zip) |
+| Ubuntu x86_64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.1/xianyu-saas-0.5.1-linux-x86_64) |
+| Ubuntu ARM64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.1/xianyu-saas-0.5.1-linux-aarch64) |
+| Windows x64（本机独立版） | [Windows 启动包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.1/xianyu-saas-0.5.1-windows-x86_64.zip) |
 
 安装请使用上表文件。其他清单与签名由程序处理；GitHub 自动生成的 “Source code” 归档不是这里的源码安装包。
 
 ### Windows 本机独立版
 
-双击 `XianyuSaaS.exe` 即可在本机启动 API、任务调度与 Worker，并打开原工作台。无需 Docker、WSL 或另外安装 Python；关闭浏览器后可继续在托盘运行。当前提供源码构建预览，见 [Windows 独立版](docs/WINDOWS_DESKTOP.md)。
+下载 Windows ZIP 并解压，双击 `Start-XianyuSaaS.cmd`，程序自动安装到当前用户的程序目录、创建桌面快捷方式并打开原工作台。无需 Docker、WSL 或另外安装 Python；关闭网页后可继续在托盘运行。本机数据独立保存，见 [Windows 启动与数据说明](docs/WINDOWS_DESKTOP.md)。
 
 ### Docker
 
 需要 Linux Docker Engine 与 Compose 插件。Windows 用户请先启动 Docker Desktop，再在 WSL2 的 Linux 文件系统中运行以下命令。
 
 ```bash
-VERSION=0.5.0
+VERSION=0.5.1
 curl -fLO "https://github.com/tswawa/xianyu-saas/releases/download/v${VERSION}/xianyu-saas-${VERSION}-source.zip"
 unzip -q "xianyu-saas-${VERSION}-source.zip"
 cd "xianyu-saas-${VERSION}"
@@ -173,7 +173,7 @@ Docker 默认仅映射本机端口。远程访问、域名与 HTTPS 配置见[�
 支持 Ubuntu 22.04、24.04 和 Debian 12，需要 systemd。根据处理器架构选择 `x86_64` 或 `aarch64`。
 
 ```bash
-VERSION=0.5.0
+VERSION=0.5.1
 ARCH=x86_64  # ARM64 改为 aarch64
 curl -fLO "https://github.com/tswawa/xianyu-saas/releases/download/v${VERSION}/xianyu-saas-${VERSION}-linux-${ARCH}"
 chmod +x "xianyu-saas-${VERSION}-linux-${ARCH}"

@@ -33,6 +33,9 @@ from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import windows_package
+
 
 class BundleError(RuntimeError):
     """Only stable codes, never Git output, environment values or secret bytes."""
@@ -93,6 +96,7 @@ REQUIRED_DOCKER_INSTALL_FILES = (
     "deploy/update-signing.pub",
 )
 PUBLIC_RUNTIME_LOCKS = frozenset({
+    "deploy/windows/requirements.lock.txt",
     "deploy/runtime/backend.lock.json",
     "deploy/runtime/python-build-standalone.lock.json",
     "deploy/runtime/worker.lock.json",
@@ -293,6 +297,7 @@ def release_version(files: dict, protocol) -> str:
 
 RELEASE_GUIDE_TEMPLATE = """## 下载
 
+- [Windows x64 本机独立版](https://github.com/tswawa/xianyu-saas/releases/download/v{version}/xianyu-saas-{version}-windows-x86_64.zip)
 - [Docker 源码安装包（source.zip）](https://github.com/tswawa/xianyu-saas/releases/download/v{version}/xianyu-saas-{version}-source.zip)
 - [Ubuntu x86_64 引导管理器](https://github.com/tswawa/xianyu-saas/releases/download/v{version}/xianyu-saas-{version}-linux-x86_64)
 - [Ubuntu ARM64 引导管理器](https://github.com/tswawa/xianyu-saas/releases/download/v{version}/xianyu-saas-{version}-linux-aarch64)
@@ -630,7 +635,7 @@ def standalone_inputs(
     return result
 
 
-def content_metadata(version: str) -> dict[str, tuple[str, str]]:
+def content_metadata(version: str, *, windows=False) -> dict[str, tuple[str, str]]:
     base = f"xianyu-saas-{version}"
     result = {
         f"{base}-source.zip": ("docker-source", "docker"),
@@ -648,6 +653,8 @@ def content_metadata(version: str) -> dict[str, tuple[str, str]]:
             f"{standalone_base}.manifest.sig": ("standalone-signature", target),
             standalone_base: ("bootstrap-manager", target),
         })
+    if windows:
+        result[windows_package.asset_name(version)] = ("windows-desktop", "windows-x86_64")
     return result
 
 
@@ -824,7 +831,17 @@ def build(args, encoded: str | None) -> dict:
             manager_path = stage / manager_name
             manager_path.write_bytes(standalone["manager"])
             manager_path.chmod(0o755)
-        metadata = content_metadata(version)
+        windows_input = getattr(args, "windows_input_root", None)
+        if windows_input:
+            windows_root = Path(windows_input).resolve()
+            if local_root not in windows_root.parents:
+                raise BundleError("release_windows_input_invalid")
+            try:
+                windows_package.create_archive(windows_root, stage / windows_package.asset_name(version), version, commit,
+                    files, epoch, secret_markers=(seed, encoded.encode("ascii")))
+            except (ValueError, OSError, KeyError, zipfile.BadZipFile):
+                raise BundleError("release_windows_input_invalid") from None
+        metadata = content_metadata(version, windows=bool(windows_input))
         if {path.name for path in stage.iterdir()} != set(metadata):
             raise BundleError("release_asset_set_invalid")
         records = []
@@ -877,6 +894,7 @@ def main(argv=None) -> int:
     parser.add_argument("--notes-output", help="Release notes path outside the published asset directory (default: ignored sibling of --output)")
     parser.add_argument("--signing-key-env", default="RELEASE_SIGNING_KEY", help="Environment variable holding a standard Base64 32-byte Ed25519 seed")
     parser.add_argument("--public-key-file", default="deploy/update-signing.pub", help="Public key path inside the selected commit")
+    parser.add_argument("--windows-input-root", help="Ignored Windows CI handoff with XianyuSaaS.exe and build-result.json")
     parser.add_argument("--standalone-input-root", required=True, help="Ignored root containing linux-*/bundle and linux-*/manager inputs")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.signing_key_env):

@@ -2617,8 +2617,9 @@ def _parse_index(raw: bytes, version: str) -> dict[str, AssetRecord]:
         kind, target, protocol = item.get("kind"), item.get("target"), item.get("manager_protocol")
         match = re.fullmatch(r"linux-(x86_64|aarch64)", target) if isinstance(target, str) else None
         generic_target = isinstance(target, str) and target in {"source", "docker", "all"}
-        platform_name = "linux" if match else "any" if generic_target else ""
-        architecture = match.group(1) if match else "any" if generic_target else ""
+        windows = target == "windows-x86_64"
+        platform_name = "linux" if match else "windows" if windows else "any" if generic_target else ""
+        architecture = match.group(1) if match else "x86_64" if windows else "any" if generic_target else ""
         if (
             not isinstance(name, str) or Path(name).name != name or name in records
             or not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= MAX_ARCHIVE_BYTES

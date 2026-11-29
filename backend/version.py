@@ -10,8 +10,8 @@ from pathlib import Path
 
 
 # Must match package.json; image builds validate this before publication.
-VERSION = "0.5.0"
-ASSET_VERSION = "20261129-04"
+VERSION = "0.5.1"
+ASSET_VERSION = "20261130-01"
 RELEASE_CHANNEL = "release"
 # Same value promises bidirectional data compatibility for Docker updates.
 # Increment for breaking database, configuration or credential format changes.

@@ -4,7 +4,7 @@
 
   const API_PREFIX = "/xianyu-saas";
   const QR_LOGIN_POLL_MS = 1500;
-  const ASSET_VERSION = "20261129-04";
+  const ASSET_VERSION = "20261130-01";
   const AI_TEXT_PLACEHOLDERS = new Set(["无", "暂无", "没有", "未填写", "待填写", "待补充", "占位", "n/a", "na", "none", "null", "todo", "tbd"]);
   const ICONS = API_PREFIX + "/assets/icons.svg?v=" + ASSET_VERSION + "#";
   // 旧版视图 key → 新版视图 key（历史会话/书签兜底）。
@@ -7736,7 +7736,7 @@
     }
     text("#releaseNoticeTitle", data.product_name || "闲鱼多店铺助手");
     text("#releaseNoticeVersion", "v" + data.version);
-    const allowedIcons = new Set(["wifi", "shield-check", "layers", "clock", "store", "package-check"]);
+    const allowedIcons = new Set(["wifi", "shield-check", "layers", "clock", "store", "package-check", "play", "database"]);
     const highlights = Array.isArray(data.highlights) ? data.highlights.slice(0, 6) : [];
     $("#releaseNoticeHighlights").innerHTML = highlights.map(item => {
       const icon = allowedIcons.has(item.icon) ? item.icon : "circle-check";

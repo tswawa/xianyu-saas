@@ -1,27 +1,11 @@
 {
-  "version": "0.5.0",
+  "version": "0.5.1",
   "product_name": "闲鱼多店铺助手",
   "highlights": [
-    {
-      "icon": "wifi",
-      "title": "登录与续期",
-      "description": "完善官方扫码与保持登录流程，继续采用低频自动续期。"
-    },
-    {
-      "icon": "shield-check",
-      "title": "店铺资料保护",
-      "description": "误扫其他账号不覆盖原店资料，店铺与库存独立保存。"
-    },
-    {
-      "icon": "layers",
-      "title": "卡密与发货模板",
-      "description": "独立卡池准确绑定，发货正文与备注分开，补货支持受控恢复。"
-    },
-    {
-      "icon": "clock",
-      "title": "运行与授权统计",
-      "description": "累计运行时长跨重启保留，成功重授权次数按店铺记录。"
-    }
+    {"icon": "layers", "title": "Windows 本机独立版", "description": "本机运行客服与发货，无需 Python、Docker 或云服务器。"},
+    {"icon": "play", "title": "双击启动，托盘运行", "description": "解压后运行启动脚本，自动打开原工作台；托盘可重新打开或退出。"},
+    {"icon": "database", "title": "本地数据独立保存", "description": "账号、店铺、卡池和资料保存在用户目录，更换程序后继续使用。"},
+    {"icon": "layers", "title": "Windows 与 Linux 双端", "description": "新增 Windows x64 下载，保留 Linux 原生和 Docker 部署。"}
   ],
   "community": {
     "group_name": "电子商务交流群",

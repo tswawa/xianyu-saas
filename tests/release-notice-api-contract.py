@@ -35,12 +35,12 @@ def main():
     second, other = login("notice-owner-b")
     anonymous = TestClient(app.app)
     assert anonymous.get("/api/version/notice").status_code == 401
-    assert anonymous.post("/api/version/notice/acknowledge", json={"version": "0.5.0", "acknowledged": True}).status_code == 401
+    assert anonymous.post("/api/version/notice/acknowledge", json={"version": "0.5.1", "acknowledged": True}).status_code == 401
     initial_changes = app.db.con.total_changes
     response = first.get("/api/version/notice")
     assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
     notice = response.json()
-    assert notice["version"] == "0.5.0" and notice["acknowledged"] is False and notice["acknowledged_at"] is None
+    assert notice["version"] == "0.5.1" and notice["acknowledged"] is False and notice["acknowledged_at"] is None
     assert len(notice["highlights"]) == 4
     assert notice["community"]["qq_group"] == "1125134674"
     assert notice["community"]["wechat_public_id"] == "tswawa9595"
@@ -48,30 +48,30 @@ def main():
     for _ in range(3): assert first.get("/api/version/notice").json()["acknowledged"] is False
     assert app.db.con.total_changes == initial_changes, "reading or displaying cannot acknowledge a release"
     for payload, status in [
-        ({"version": "0.5.0", "acknowledged": False}, 400),
-        ({"version": "0.5.0", "acknowledged": "true"}, 422),
-        ({"version": "0.5.0", "acknowledged": 1}, 422),
-        ({"version": "0.5.0", "acknowledged": True, "user_id": other}, 422),
-        ({"version": "0.5.1", "acknowledged": True}, 409),
+        ({"version": "0.5.1", "acknowledged": False}, 400),
+        ({"version": "0.5.1", "acknowledged": "true"}, 422),
+        ({"version": "0.5.1", "acknowledged": 1}, 422),
+        ({"version": "0.5.1", "acknowledged": True, "user_id": other}, 422),
+        ({"version": "0.5.2", "acknowledged": True}, 409),
         ({"version": "0.4.7", "acknowledged": True}, 409),
     ]:
         denied = first.post("/api/version/notice/acknowledge", json=payload)
         assert denied.status_code == status, denied.text
-        assert app.db.release_notice_acknowledged_at(uid, "0.5.0") is None
+        assert app.db.release_notice_acknowledged_at(uid, "0.5.1") is None
     with patch.dict(os.environ, {"SAAS_TESTING": "0"}):
-        blocked = first.post("/api/version/notice/acknowledge", json={"version": "0.5.0", "acknowledged": True}, headers={"Origin": "https://untrusted.example"})
+        blocked = first.post("/api/version/notice/acknowledge", json={"version": "0.5.1", "acknowledged": True}, headers={"Origin": "https://untrusted.example"})
     assert blocked.status_code == 403
     with patch.object(app.db, "acknowledge_release_notice", side_effect=sqlite3.OperationalError("offline failure")):
-        failure = first.post("/api/version/notice/acknowledge", json={"version": "0.5.0", "acknowledged": True})
+        failure = first.post("/api/version/notice/acknowledge", json={"version": "0.5.1", "acknowledged": True})
     assert failure.status_code == 503 and "offline failure" not in failure.text
     assert first.get("/api/version/notice").json()["acknowledged"] is False
-    accepted = first.post("/api/version/notice/acknowledge", json={"version": "0.5.0", "acknowledged": True})
+    accepted = first.post("/api/version/notice/acknowledge", json={"version": "0.5.1", "acknowledged": True})
     assert accepted.status_code == 200 and accepted.json()["acknowledged"] is True
-    timestamp = app.db.release_notice_acknowledged_at(uid, "0.5.0")
+    timestamp = app.db.release_notice_acknowledged_at(uid, "0.5.1")
     assert timestamp is not None
     for _ in range(3):
-        assert first.post("/api/version/notice/acknowledge", json={"version": "0.5.0", "acknowledged": True}).status_code == 200
-        assert app.db.release_notice_acknowledged_at(uid, "0.5.0") == timestamp
+        assert first.post("/api/version/notice/acknowledge", json={"version": "0.5.1", "acknowledged": True}).status_code == 200
+        assert app.db.release_notice_acknowledged_at(uid, "0.5.1") == timestamp
     assert first.get("/api/version/notice").json()["acknowledged"] is True
     assert second.get("/api/version/notice").json()["acknowledged"] is False
     another_browser, _ = login("notice-owner-a", create=False)
@@ -80,20 +80,20 @@ def main():
     assert first.get("/api/version/notice", headers={"X-Shop-Account": "notice-second-shop"}).json()["acknowledged"] is True
     reopened = DB(str(RUN / "control.db"))
     try:
-        assert reopened.release_notice_acknowledged_at(uid, "0.5.0") == timestamp
-        assert reopened.release_notice_acknowledged_at(other, "0.5.0") is None
+        assert reopened.release_notice_acknowledged_at(uid, "0.5.1") == timestamp
+        assert reopened.release_notice_acknowledged_at(other, "0.5.1") is None
     finally:
         reopened.con.close()
-    next_version = lambda *_args, **_kwargs: {"version": "0.5.1"}
+    next_version = lambda *_args, **_kwargs: {"version": "0.5.2"}
     with patch.object(release_notice, "version_payload", next_version), patch.object(app, "version_payload", next_version), \
             patch.object(release_notice, "local_release_notes", return_value="Next release notes"):
         updated = first.get("/api/version/notice").json()
-        assert updated["version"] == "0.5.1" and updated["acknowledged"] is False
+        assert updated["version"] == "0.5.2" and updated["acknowledged"] is False
         assert updated["highlights"] == [] and updated["notes"] == "Next release notes"
-        assert first.post("/api/version/notice/acknowledge", json={"version": "0.5.0", "acknowledged": True}).status_code == 409
-        assert first.post("/api/version/notice/acknowledge", json={"version": "0.5.1", "acknowledged": True}).status_code == 200
-    assert app.db.release_notice_acknowledged_at(uid, "0.5.0") == timestamp
-    assert app.db.release_notice_acknowledged_at(uid, "0.5.1") is not None
+        assert first.post("/api/version/notice/acknowledge", json={"version": "0.5.1", "acknowledged": True}).status_code == 409
+        assert first.post("/api/version/notice/acknowledge", json={"version": "0.5.2", "acknowledged": True}).status_code == 200
+    assert app.db.release_notice_acknowledged_at(uid, "0.5.1") == timestamp
+    assert app.db.release_notice_acknowledged_at(uid, "0.5.2") is not None
     print("release notice API: read-only unseen state, explicit strict confirmation, per-user/version persistence, second browser, shop switch, restart, duplicate idempotency, CSRF, save failure and new-version isolation passed")
 
 

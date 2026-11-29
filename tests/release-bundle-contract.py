@@ -549,10 +549,15 @@ def workflow_contract(repo: Repository, output: Path):
     assert "standalone-${{ matrix.target }}" in standalone_section
     assert "RELEASE_SIGNING_KEY" not in standalone_section
     assert workflow.count("secrets.RELEASE_SIGNING_KEY") == 1
-    assert "needs: [validate, standalone]" in publish_section
+    assert "needs: [validate, standalone, windows]" in publish_section
     assert "--standalone-input-root .local/standalone-inputs" in publish_section
+    assert "--windows-input-root .local/windows-input" in publish_section
+    windows_section = workflow.split("  windows:\n", 1)[1].split("  publish:\n", 1)[0]
+    assert "runs-on: windows-2025" in windows_section and "--require-hashes" in windows_section
+    assert "tests/windows-runtime-contract.py" in windows_section and "--executable" in windows_section
+    assert "RELEASE_SIGNING_KEY" not in windows_section
     assert '--notes-output ".local/releases/$RELEASE_VERSION-release-notes.md"' in publish_section
-    assert 'assets=("$dir"/*)' in publish_section and 'test "${#assets[@]}" -eq 14' in publish_section
+    assert 'assets=("$dir"/*)' in publish_section and 'test "${#assets[@]}" -eq 15' in publish_section
     assert 'notes_file=".local/releases/$RELEASE_VERSION-release-notes.md"' in publish_section
     assert 'test -s "$notes_file"' in publish_section
     assert '--notes-file "$notes_file"' in publish_section
