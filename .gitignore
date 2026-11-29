@@ -22,6 +22,7 @@ config/*.local
 **/*_credential.*
 **/credentials.*
 **/*_credentials.*
+!backend/login_credentials.py
 test-codes.txt
 
 # Runtime state and databases
