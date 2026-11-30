@@ -74,7 +74,7 @@ def main():
     origin = ""
     try:
         first = launch()
-        assert request("/version/public")[1]["version"] == "0.5.1"
+        assert request("/version/public")[1]["version"] == "0.5.0"
         assert request("/auth/capabilities")[1]["first_registration_available"] is True
         result = request("/auth/register", {"username": username, "password": password})[1]
         assert result["role"] == "admin"
@@ -86,7 +86,7 @@ def main():
         phases.append("windows-update-capability-reported-correctly")
         notice = request("/version/notice")[1]
         assert notice["acknowledged"] is False
-        request("/version/notice/acknowledge", {"version": "0.5.1", "acknowledged": True})
+        request("/version/notice/acknowledge", {"version": "0.5.0", "acknowledged": True})
         phases.append("explicit-release-acknowledgement")
         a = request("/bot/cards", {"name": "Offline pool A", "codes": [{"code": "SYNTHETIC-WINDOWS-ONLY-A"}]})[1]["pool"]["id"]
         b = request("/bot/cards", {"name": "Offline pool B", "codes": [{"code": "SYNTHETIC-WINDOWS-ONLY-B"}]})[1]["pool"]["id"]

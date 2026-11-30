@@ -23,8 +23,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
-sys.path.insert(0, str(ROOT / "scripts"))
-import windows_package
 
 from docker_update_protocol import DockerUpdateError, docker_asset_names, extract_verified_source, verify_docker_manifest
 from standalone_runtime import (
@@ -122,7 +120,7 @@ def verify_signature(key: Ed25519PublicKey, payload: bytes, signature: bytes, co
         raise VerificationError(code) from None
 
 
-def expected_content(version: str, *, windows=False) -> dict[str, dict]:
+def expected_content(version: str) -> dict[str, dict]:
     base = f"xianyu-saas-{version}"
     docker = docker_asset_names(version)
     result = {
@@ -142,8 +140,6 @@ def expected_content(version: str, *, windows=False) -> dict[str, dict]:
             signature: {"kind": "standalone-signature", "target": target},
             manager_asset_name(version, architecture): {"kind": "bootstrap-manager", "target": target},
         })
-    if windows:
-        result[windows_package.asset_name(version)] = {"kind": "windows-desktop", "target": "windows-x86_64"}
     return result
 
 
@@ -339,8 +335,7 @@ def verify(folder: Path, version: str, commit: str, public_key_path: Path) -> di
         key, public_raw = public_key(public_key_path.read_bytes())
     except OSError:
         raise VerificationError("release_directory_invalid") from None
-    has_windows = (folder / windows_package.asset_name(version)).exists()
-    content = expected_content(version, windows=has_windows)
+    content = expected_content(version)
     expected_names = set(content) | {"artifacts.json", "artifacts.json.sig"}
     actual_names = {path.name for path in folder.iterdir()}
     if actual_names != expected_names:
@@ -368,11 +363,6 @@ def verify(folder: Path, version: str, commit: str, public_key_path: Path) -> di
         indexed[name] = item
     if set(indexed) != set(content):
         raise VerificationError("release_index_invalid")
-    if has_windows:
-        try:
-            windows_package.verify_archive(folder / windows_package.asset_name(version), version, commit)
-        except (ValueError, OSError, KeyError, zipfile.BadZipFile):
-            raise VerificationError("release_windows_invalid") from None
     verify_docker(folder, version, commit, public_raw)
     for architecture in sorted(SUPPORTED_ARCHITECTURES):
         verify_standalone(folder, version, commit, architecture, key)

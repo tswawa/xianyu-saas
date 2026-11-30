@@ -174,55 +174,8 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
-  windows:
-    needs: validate
-    runs-on: windows-2025
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: deploy/windows/requirements.lock.txt
-      - name: Install locked Windows dependencies
-        run: python -m pip install --require-hashes -r deploy/windows/requirements.lock.txt
-      - name: Verify native Windows contracts
-        run: |
-          python -B tests/windows-runtime-contract.py
-          python -B tests/windows-standalone-contract.py
-      - name: Build Windows executable
-        run: python scripts/build-windows.py --output .local/windows-build
-      - name: Verify actual Windows executable
-        run: |
-          python -B tests/windows-standalone-contract.py --executable .local/windows-build/app/XianyuSaaS.exe
-          python -B tests/windows-startup-contract.py --executable .local/windows-build/app/XianyuSaaS.exe
-          python -c "import subprocess; subprocess.run(['.local/windows-build/app/XianyuSaaS.exe','--check-runtime','--diagnostics-output','.local/windows-build/runtime-check.json'],check=True,timeout=60)"
-      - name: Prepare public Windows handoff
-        shell: python
-        run: |
-          import json, pathlib, shutil
-          source = pathlib.Path('.local/windows-build')
-          out = pathlib.Path('.local/windows-input')
-          out.mkdir()
-          record = json.loads((source/'build-result.json').read_text())
-          assert record['dirty'] is False
-          assert json.loads((source/'runtime-check.json').read_text())['ok'] is True
-          shutil.copyfile(source/'app/XianyuSaaS.exe',out/'XianyuSaaS.exe')
-          shutil.copyfile(source/'build-result.json',out/'build-result.json')
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-x86_64
-          path: .local/windows-input/
-          if-no-files-found: error
-          retention-days: 2
-
   publish:
-    needs: [validate, standalone, windows]
+    needs: [validate, standalone]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -267,11 +220,6 @@ jobs:
         with:
           name: standalone-linux-aarch64
           path: .local/downloads/linux-aarch64
-      - name: Download Windows desktop handoff
-        uses: actions/download-artifact@v4
-        with:
-          name: windows-x86_64
-          path: .local/windows-input
       - name: Extract unsigned standalone handoffs
         run: |
           for target in linux-x86_64 linux-aarch64; do
@@ -292,7 +240,6 @@ jobs:
           python scripts/build-release.py \
             --ref "$RELEASE_COMMIT" \
             --standalone-input-root .local/standalone-inputs \
-            --windows-input-root .local/windows-input \
             --output ".local/releases/$RELEASE_VERSION" \
             --notes-output ".local/releases/$RELEASE_VERSION-release-notes.md"
       - name: Validate complete signed release
@@ -325,7 +272,7 @@ jobs:
           notes_file=".local/releases/$RELEASE_VERSION-release-notes.md"
           test -s "$notes_file"
           assets=("$dir"/*)
-          test "${#assets[@]}" -eq 15
+          test "${#assets[@]}" -eq 14
           for asset in "${assets[@]}"; do test -s "$asset"; done
           prerelease=(--prerelease=false)
           latest=(--latest)

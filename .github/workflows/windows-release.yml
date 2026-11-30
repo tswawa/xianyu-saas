@@ -1,0 +1,134 @@
+name: windows supplement
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release receiving Windows files
+        required: true
+        default: v0.5.0
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-supplement-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  windows:
+    needs: validate
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: deploy/windows/requirements.lock.txt
+      - name: Install locked Windows dependencies
+        run: python -m pip install --require-hashes -r deploy/windows/requirements.lock.txt
+      - name: Verify native Windows contracts
+        run: |
+          python -B tests/windows-runtime-contract.py
+          python -B tests/windows-standalone-contract.py
+      - name: Build native Windows executable
+        run: python scripts/build-windows.py --output .local/windows-build
+      - name: Test the actual EXE and startup script
+        run: |
+          python -B tests/windows-standalone-contract.py --executable .local/windows-build/app/XianyuSaaS.exe
+          python -B tests/windows-startup-contract.py --executable .local/windows-build/app/XianyuSaaS.exe
+          python -c "import subprocess; subprocess.run(['.local/windows-build/app/XianyuSaaS.exe','--check-runtime','--diagnostics-output','.local/windows-build/runtime-check.json'],check=True,timeout=60)"
+      - name: Prepare unsigned handoff
+        shell: python
+        run: |
+          import json, pathlib, shutil
+          source = pathlib.Path('.local/windows-build')
+          out = pathlib.Path('.local/windows-input')
+          out.mkdir()
+          record = json.loads((source/'build-result.json').read_text())
+          assert record['dirty'] is False
+          assert json.loads((source/'runtime-check.json').read_text())['ok'] is True
+          shutil.copyfile(source/'app/XianyuSaaS.exe',out/'XianyuSaaS.exe')
+          shutil.copyfile(source/'build-result.json',out/'build-result.json')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: .local/windows-input/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [validate, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Snapshot existing release and reject name collisions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p .local/windows-publication
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,assets > .local/windows-publication/before.json
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          version = json.loads(Path('package.json').read_text())['version']
+          existing = json.loads(Path('.local/windows-publication/before.json').read_text())
+          assert os.environ['RELEASE_TAG'] == 'v'+version == existing['tagName']
+          assert existing['isDraft'] is False and len(existing['assets']) >= 14
+          assert not any(item['name'].startswith('xianyu-saas-'+version+'-windows') for item in existing['assets'])
+          PY
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x86_64
+          path: .local/windows-input
+      - name: Install signing dependencies
+        run: python -m pip install cryptography==46.0.1
+      - name: Build and sign Windows supplement
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          version=$(python -c "import json; print(json.load(open('package.json'))['version'])")
+          python scripts/build-windows-addon.py --input .local/windows-input --output .local/windows-supplement --version "$version" --commit "$GITHUB_SHA"
+      - name: Upload only new Windows assets and verify remote signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          version=$(python -c "import json; print(json.load(open('package.json'))['version'])")
+          gh release upload "$RELEASE_TAG" .local/windows-supplement/* --repo "$GITHUB_REPOSITORY"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "xianyu-saas-$version-windows*" --dir .local/windows-remote
+          python scripts/build-windows-addon.py --verify --output .local/windows-remote --version "$version" --commit "$GITHUB_SHA"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets > .local/windows-publication/after.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          before = json.loads(Path('.local/windows-publication/before.json').read_text())['assets']
+          after = {item['name']: item for item in json.loads(Path('.local/windows-publication/after.json').read_text())['assets']}
+          assert all(after[item['name']]['url'] == item['url'] and after[item['name']]['size'] == item['size'] for item in before)
+          assert len(after) == len(before)+4
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-signed-supplement
+          path: .local/windows-supplement/
+          if-no-files-found: error
+          retention-days: 14
