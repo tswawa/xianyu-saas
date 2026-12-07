@@ -167,6 +167,22 @@ def normalize_auth_state(payload):
     return state
 
 
+def _replace_file(source, destination):
+    if os.name != "nt":
+        os.replace(source, destination)
+        return
+    delay = 0.01
+    for attempt in range(10):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in {5, 32} or attempt == 9:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2.0, 0.1)
+
+
 class AuthStateStore:
     def __init__(self, path):
         self.path = os.path.abspath(path)
@@ -212,13 +228,14 @@ class AuthStateStore:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary_path, self.path)
+            _replace_file(temporary_path, self.path)
             os.chmod(self.path, 0o600)
-            directory_descriptor = os.open(self.directory, os.O_RDONLY)
-            try:
-                os.fsync(directory_descriptor)
-            finally:
-                os.close(directory_descriptor)
+            if os.name != "nt":
+                directory_descriptor = os.open(self.directory, os.O_RDONLY)
+                try:
+                    os.fsync(directory_descriptor)
+                finally:
+                    os.close(directory_descriptor)
         finally:
             if descriptor is not None:
                 os.close(descriptor)

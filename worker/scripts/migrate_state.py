@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 
@@ -99,8 +100,8 @@ def _load_json(path: Path, expected_type: type):
 
 def _sqlite_backup(source: Path, destination: Path) -> None:
     source_uri = f"file:{source.resolve()}?mode=ro"
-    with sqlite3.connect(source_uri, uri=True) as source_conn:
-        with sqlite3.connect(destination) as destination_conn:
+    with closing(sqlite3.connect(source_uri, uri=True)) as source_conn:
+        with closing(sqlite3.connect(destination)) as destination_conn:
             source_conn.backup(destination_conn)
     os.chmod(destination, 0o600)
 
@@ -162,7 +163,7 @@ def _quarantine_legacy_ledgers(source: Path, staging: Path) -> bool:
 
 
 def _check_sqlite(path: Path, foreign_keys: bool = False) -> None:
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn:
         integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
         if integrity != "ok":
             raise RuntimeError(f"SQLite integrity check failed: {path.name}")
@@ -220,7 +221,7 @@ def migrate(source_dir: str, destination_dir: str) -> dict:
 
         _check_sqlite(chat_target)
         _check_sqlite(delivery_target, foreign_keys=True)
-        with sqlite3.connect(chat_target) as conn:
+        with closing(sqlite3.connect(chat_target)) as conn:
             chat_messages = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         inventory_counts = store.inventory_counts()
 

@@ -5,6 +5,7 @@ import argparse
 import re
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 
@@ -25,21 +26,22 @@ def resolve_review(database, order_key, resolution):
     if not database_path.is_file():
         raise RuntimeError("delivery database does not exist")
     now = time.time()
-    with sqlite3.connect(database_path, timeout=10) as conn:
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 10000")
-        conn.execute("BEGIN IMMEDIATE")
-        cursor = conn.execute(
-            """
-            UPDATE manual_reviews
-            SET status = 'resolved', resolution = ?,
-                updated_at = ?, resolved_at = ?
-            WHERE order_key = ? AND status = 'open'
-            """,
-            (resolution, now, now, order_key),
-        )
-        if cursor.rowcount != 1:
-            raise RuntimeError("open review was not found")
+    with closing(sqlite3.connect(database_path, timeout=10)) as conn:
+        with conn:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 10000")
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                """
+                UPDATE manual_reviews
+                SET status = 'resolved', resolution = ?,
+                    updated_at = ?, resolved_at = ?
+                WHERE order_key = ? AND status = 'open'
+                """,
+                (resolution, now, now, order_key),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("open review was not found")
     return True
 
 

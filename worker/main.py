@@ -21,7 +21,7 @@ from platform_profile import DINGTALK_REGISTRATION_UA, websocket_headers
 from private_auth_storage import PrivateAuthStorage
 import sys
 import random
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from decimal import Decimal, InvalidOperation
 from urllib.parse import parse_qs, urlparse
 
@@ -346,6 +346,8 @@ def load_products_config_file(path):
         flags |= os.O_NOFOLLOW
     descriptor = None
     try:
+        if os.name == 'nt' and getattr(os.lstat(path), 'st_file_attributes', 0) & 0x400:
+            raise RuntimeError("products_config.json 必须是普通文件")
         descriptor = os.open(path, flags)
         stat_result = os.fstat(descriptor)
         if not stat.S_ISREG(stat_result.st_mode):
@@ -761,6 +763,7 @@ class XianyuLive:
         self.connection_ready = asyncio.Event()
         self.pending_send_acks = {}
         self.heartbeat_mids = set()
+        self.registration_mid = None
         # 无历史会话补发：按请求 mid 关联 SingleChatConversation/create 响应。
         self.pending_conversation_requests = {}
         self.conversation_create_timeout = read_number_env(
@@ -998,43 +1001,44 @@ class XianyuLive:
                 self.llm_lock.release()
 
     def _init_assistant_draft_provenance(self):
-        with sqlite3.connect(self.chat_db_file, timeout=10) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS assistant_draft_provenance (
-                    source_id TEXT PRIMARY KEY,
-                    reply_origin TEXT NOT NULL CHECK(reply_origin IN ('rule', 'ai')),
-                    config_revision INTEGER,
-                    automation_revision TEXT,
-                    updated_at REAL NOT NULL,
-                    CHECK(
-                        (reply_origin = 'rule' AND config_revision IS NULL)
-                        OR
-                        (reply_origin = 'ai' AND config_revision >= 0)
-                    )
-                )
-                """
-            )
-            columns = {
-                str(row[1])
-                for row in conn.execute(
-                    "PRAGMA table_info(assistant_draft_provenance)"
-                ).fetchall()
-            }
-            if "automation_revision" not in columns:
+        with closing(sqlite3.connect(self.chat_db_file, timeout=10)) as conn:
+            with conn:
                 conn.execute(
-                    "ALTER TABLE assistant_draft_provenance "
-                    "ADD COLUMN automation_revision TEXT"
+                    """
+                    CREATE TABLE IF NOT EXISTS assistant_draft_provenance (
+                        source_id TEXT PRIMARY KEY,
+                        reply_origin TEXT NOT NULL CHECK(reply_origin IN ('rule', 'ai')),
+                        config_revision INTEGER,
+                        automation_revision TEXT,
+                        updated_at REAL NOT NULL,
+                        CHECK(
+                            (reply_origin = 'rule' AND config_revision IS NULL)
+                            OR
+                            (reply_origin = 'ai' AND config_revision >= 0)
+                        )
+                    )
+                    """
                 )
-            conn.execute(
-                """
-                DELETE FROM assistant_draft_provenance
-                WHERE source_id NOT IN (
-                    SELECT source_id FROM assistant_outcomes
-                    WHERE role = 'assistant_pending'
+                columns = {
+                    str(row[1])
+                    for row in conn.execute(
+                        "PRAGMA table_info(assistant_draft_provenance)"
+                    ).fetchall()
+                }
+                if "automation_revision" not in columns:
+                    conn.execute(
+                        "ALTER TABLE assistant_draft_provenance "
+                        "ADD COLUMN automation_revision TEXT"
+                    )
+                conn.execute(
+                    """
+                    DELETE FROM assistant_draft_provenance
+                    WHERE source_id NOT IN (
+                        SELECT source_id FROM assistant_outcomes
+                        WHERE role = 'assistant_pending'
+                    )
+                    """
                 )
-                """
-            )
 
     def _store_assistant_draft_provenance(
         self,
@@ -1056,30 +1060,31 @@ class XianyuLive:
         ):
             raise ValueError("assistant draft automation revision is invalid")
         revision = config_revision if origin == "ai" else None
-        with sqlite3.connect(self.chat_db_file, timeout=10) as conn:
-            conn.execute(
-                """
-                INSERT INTO assistant_draft_provenance(
-                    source_id, reply_origin, config_revision,
-                    automation_revision, updated_at
-                ) VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(source_id) DO UPDATE SET
-                    reply_origin = excluded.reply_origin,
-                    config_revision = excluded.config_revision,
-                    automation_revision = excluded.automation_revision,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    str(source_id),
-                    origin,
-                    revision,
-                    automation_revision,
-                    time.time(),
-                ),
-            )
+        with closing(sqlite3.connect(self.chat_db_file, timeout=10)) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO assistant_draft_provenance(
+                        source_id, reply_origin, config_revision,
+                        automation_revision, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(source_id) DO UPDATE SET
+                        reply_origin = excluded.reply_origin,
+                        config_revision = excluded.config_revision,
+                        automation_revision = excluded.automation_revision,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        str(source_id),
+                        origin,
+                        revision,
+                        automation_revision,
+                        time.time(),
+                    ),
+                )
 
     def _assistant_draft_provenance(self, source_id):
-        with sqlite3.connect(self.chat_db_file, timeout=10) as conn:
+        with closing(sqlite3.connect(self.chat_db_file, timeout=10)) as conn:
             row = conn.execute(
                 """
                 SELECT reply_origin, config_revision, automation_revision
@@ -1097,11 +1102,12 @@ class XianyuLive:
         }
 
     def _delete_assistant_draft_provenance(self, source_id):
-        with sqlite3.connect(self.chat_db_file, timeout=10) as conn:
-            conn.execute(
-                "DELETE FROM assistant_draft_provenance WHERE source_id = ?",
-                (str(source_id),),
-            )
+        with closing(sqlite3.connect(self.chat_db_file, timeout=10)) as conn:
+            with conn:
+                conn.execute(
+                    "DELETE FROM assistant_draft_provenance WHERE source_id = ?",
+                    (str(source_id),),
+                )
 
     def _state_input_path(self, filename):
         # Missing account inventory must never fall back to another account's
@@ -1146,6 +1152,27 @@ class XianyuLive:
     def _set_auth_state(self, **changes):
         self.auth_snapshot = self.auth_state_store.update(**changes)
         return self.auth_snapshot
+
+    def _set_auth_state_safe(self, **changes):
+        try:
+            return self._set_auth_state(**changes)
+        except OSError as exc:
+            logger.warning("授权状态文件写入临时失败 error={}", type(exc).__name__)
+            return self.auth_snapshot
+
+    async def _close_websocket(self, ws):
+        if ws is None:
+            return
+        try:
+            await asyncio.wait_for(ws.close(), timeout=5.0)
+        except Exception as exc:
+            logger.warning("关闭 WebSocket 异常，强制中止传输 error={}", type(exc).__name__)
+            transport = getattr(ws, "transport", None)
+            if transport is not None:
+                try:
+                    transport.abort()
+                except Exception:
+                    pass
 
     def _persist_mtop_cookies(self):
         session = getattr(self.xianyu, "session", None)
@@ -1371,7 +1398,11 @@ class XianyuLive:
                     # product, but only a tenant-owned private copy can
                     # authorize delivery by attaching its payload.
                     continue
-                if config_mode != 0o600:
+                private_config = config_mode == 0o600
+                if os.name == "nt":
+                    from windows_runtime import private_file
+                    private_config = private_file(self.products_config_file)
+                if not private_config:
                     raise RuntimeError("包含资料正文的商品配置权限必须是 0600")
                 if (
                     not isinstance(material_payload, str)
@@ -2385,10 +2416,7 @@ class XianyuLive:
         self._write_auth_status(code, True)
         websocket = self.ws
         if websocket is not None:
-            try:
-                await websocket.close()
-            except Exception as exc:
-                logger.warning("认证失败关闭连接异常 error={}", type(exc).__name__)
+            await self._close_websocket(websocket)
 
     async def _record_transient_token_failure(self, code):
         if code not in {
@@ -2405,7 +2433,7 @@ class XianyuLive:
         failure_class = (
             "CAPABILITY_RESTRICTED" if code == "account_restricted" else "TRANSIENT"
         )
-        self._set_auth_state(
+        self._set_auth_state_safe(
             phase="DEGRADED",
             mtop_token="DEGRADED",
             websocket=("REGISTERED" if self._has_live_websocket() else "DISCONNECTED"),
@@ -2440,7 +2468,7 @@ class XianyuLive:
             if now < self.next_token_refresh_at:
                 return self.current_token
 
-            self._set_auth_state(
+            self._set_auth_state_safe(
                 phase=("WS_REGISTERED" if self._has_live_websocket() else "SESSION_VALID"),
                 mtop_token="REFRESHING",
                 websocket=("REGISTERED" if self._has_live_websocket() else "DISCONNECTED"),
@@ -2479,7 +2507,7 @@ class XianyuLive:
                 self.next_token_refresh_at = self._next_regular_refresh_at(refreshed_at)
                 self.token_consecutive_failures = 0
                 self._token_refresh_generation += 1
-                self._set_auth_state(
+                self._set_auth_state_safe(
                     phase=("WS_REGISTERED" if self._has_live_websocket() else "TOKEN_VALID"),
                     session="VALID",
                     mtop_token="VALID",
@@ -2529,7 +2557,7 @@ class XianyuLive:
         self._reconnect_generation = generation
         self.connection_restart_flag = True
         logger.info("Token刷新成功，准备受控重连")
-        await self.ws.close()
+        await self._close_websocket(self.ws)
         return True
 
     async def token_refresh_loop(self):
@@ -2543,10 +2571,24 @@ class XianyuLive:
                 new_token = await self.refresh_token()
             except AuthenticationUnavailableError:
                 return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                backoff = min(max(float(self.token_retry_interval), 1.0), 60.0)
+                logger.warning("Token刷新调度临时异常，将继续重试 error={} delay={:.1f}", type(exc).__name__, backoff)
+                await asyncio.sleep(backoff)
+                continue
             if new_token and self._token_refresh_generation != previous_generation:
-                if await self._request_controlled_reconnect(
-                    self._token_refresh_generation
-                ):
+                try:
+                    if await self._request_controlled_reconnect(
+                        self._token_refresh_generation
+                    ):
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Token刷新受控重连异常 error={}", type(exc).__name__)
+                    await self._close_websocket(self.ws)
                     return
 
     async def _outgoing_image_content(self, media):
@@ -3166,7 +3208,7 @@ class XianyuLive:
         if not self.current_token:
             logger.error("无法获取有效Token，初始化失败")
             raise AuthenticationUnavailableError("token_unavailable")
-        self._set_auth_state(
+        self._set_auth_state_safe(
             phase="TOKEN_VALID",
             session="VALID",
             mtop_token="VALID",
@@ -3176,6 +3218,8 @@ class XianyuLive:
             needs_human=False,
         )
 
+        reg_mid = generate_mid()
+        self.registration_mid = reg_mid
         msg = {
             "lwp": "/reg",
             "headers": {
@@ -3187,21 +3231,21 @@ class XianyuLive:
                 "wv": "im:3,au:3,sy:6",
                 "sync": "0,0;0;0;",
                 "did": self.device_id,
-                "mid": generate_mid()
+                "mid": reg_mid
             }
         }
-        await ws.send(json.dumps(msg))
+        await asyncio.wait_for(ws.send(json.dumps(msg)), timeout=15.0)
         # 生产默认保留短暂注册等待；测试只注入此值为 0，绝不全局替换
         # asyncio.sleep，否则后台刷新循环会退化为无限忙循环。
         await asyncio.sleep(self.websocket_registration_wait_seconds)
         msg = {"lwp": "/r/SyncStatus/ackDiff", "headers": {"mid": "5701741704675979 0"}, "body": [
             {"pipeline": "sync", "tooLong2Tag": "PNM,1", "channel": "sync", "topic": "sync", "highPts": 0,
              "pts": int(time.time() * 1000) * 1000, "seq": 0, "timestamp": int(time.time() * 1000)}]}
-        await ws.send(json.dumps(msg))
+        await asyncio.wait_for(ws.send(json.dumps(msg)), timeout=15.0)
         logger.info('连接注册完成')
         if self.ws is ws:
             self.connection_ready.set()
-            self._set_auth_state(
+            self._set_auth_state_safe(
                 phase="WS_REGISTERED",
                 session="VALID",
                 mtop_token="VALID",
@@ -4915,28 +4959,52 @@ class XianyuLive:
             logger.error("发送心跳包失败: {}", type(e).__name__)
             raise
 
+    async def _handle_registration_response(self, ws, message_data):
+        if not self.registration_mid or not isinstance(message_data, dict):
+            return None
+        headers = message_data.get("headers")
+        if not isinstance(headers, dict) or headers.get("mid") != self.registration_mid:
+            return None
+        self.registration_mid = None
+        code = message_data.get("code")
+        if code == 200:
+            self.last_heartbeat_response = time.time()
+            return "ok"
+        logger.warning("WebSocket注册响应异常，准备刷新Token并重连 code={}", code)
+        self.current_token = None
+        self.next_token_refresh_at = 0.0
+        self.connection_restart_flag = False
+        await self._close_websocket(ws)
+        return "rejected"
+
     async def heartbeat_loop(self, ws):
         """心跳维护循环"""
+        send_timeout = min(max(float(self.heartbeat_interval), 5.0), 15.0)
         while True:
             try:
                 current_time = time.time()
+                if current_time < self.last_heartbeat_time:
+                    self.last_heartbeat_time = current_time - self.heartbeat_interval
+                if current_time < self.last_heartbeat_response:
+                    self.last_heartbeat_response = current_time
+
+                # Keep the reader alive long enough for sparse server heartbeat responses.
+                # Check timeout before sending so post-sleep or half-open sockets reconnect immediately.
+                if (current_time - self.last_heartbeat_response) > self.heartbeat_timeout:
+                    logger.warning("心跳响应超时，主动断开连接触发重连")
+                    await self._close_websocket(ws)
+                    break
 
                 # 检查是否需要发送心跳
                 if current_time - self.last_heartbeat_time >= self.heartbeat_interval:
-                    await self.send_heartbeat(ws)
-
-                # Keep the reader alive long enough for sparse server heartbeat responses.
-                if (current_time - self.last_heartbeat_response) > self.heartbeat_timeout:
-                    logger.warning("心跳响应超时，主动断开连接触发重连")
-                    try:
-                        await ws.close()
-                    except Exception:
-                        pass
-                    break
+                    await asyncio.wait_for(self.send_heartbeat(ws), timeout=send_timeout)
 
                 await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
-                logger.error("心跳循环出错: {}", type(e).__name__)
+                logger.error("心跳循环出错，主动断开连接触发重连: {}", type(e).__name__)
+                await self._close_websocket(ws)
                 break
 
     async def handle_heartbeat_response(self, message_data):
@@ -5167,7 +5235,7 @@ class XianyuLive:
                         self.cookies_str = cookie_snapshot
 
                 headers = websocket_headers(self.cookies_str)
-                self._set_auth_state(
+                self._set_auth_state_safe(
                     phase="TOKEN_VALID",
                     session="VALID",
                     mtop_token="VALID",
@@ -5216,6 +5284,15 @@ class XianyuLive:
                             if await self.handle_heartbeat_response(message_data):
                                 continue
 
+                            # 处理连接注册响应：若服务端拒绝 /reg，刷新 Token 并重连。
+                            reg_outcome = await self._handle_registration_response(
+                                websocket, message_data
+                            )
+                            if reg_outcome == "ok":
+                                continue
+                            if reg_outcome == "rejected":
+                                break
+
                             # 会话创建响应：按 mid 完成 Future，不当作买家消息入库。
                             if self._resolve_conversation_response(message_data):
                                 continue
@@ -5230,7 +5307,7 @@ class XianyuLive:
                                         "同步包持久化失败，关闭连接等待平台重放 error={}",
                                         type(exc).__name__,
                                     )
-                                    await websocket.close()
+                                    await self._close_websocket(websocket)
                                     break
                                 continue
                             await self._send_inbound_ack(websocket, message_data)
@@ -5247,7 +5324,7 @@ class XianyuLive:
             except websockets.exceptions.ConnectionClosed:
                 logger.warning("WebSocket连接已关闭")
                 if not self.connection_restart_flag and not self.authentication_failure_code:
-                    self._set_auth_state(
+                    self._set_auth_state_safe(
                         phase="DEGRADED",
                         websocket="DEGRADED",
                         failure_code="network_error",
@@ -5259,7 +5336,7 @@ class XianyuLive:
             except Exception as e:
                 logger.error("连接发生错误: {}", type(e).__name__)
                 if not self.authentication_failure_code:
-                    self._set_auth_state(
+                    self._set_auth_state_safe(
                         phase="DEGRADED",
                         websocket="DEGRADED",
                         failure_code="network_error",
@@ -5271,6 +5348,7 @@ class XianyuLive:
             finally:
                 self.connection_ready.clear()
                 self.heartbeat_mids.clear()
+                self.registration_mid = None
                 for future in tuple(self.pending_send_acks.values()):
                     if not future.done():
                         future.set_exception(ConnectionError("websocket disconnected"))
@@ -5325,7 +5403,7 @@ class XianyuLive:
 
                 # 如果是主动重启，Token 仍有效，立即进行下一次受控握手。
                 if self.connection_restart_flag:
-                    self._set_auth_state(
+                    self._set_auth_state_safe(
                         phase="TOKEN_VALID",
                         session="VALID",
                         mtop_token="VALID",
@@ -5400,4 +5478,7 @@ if __name__ == '__main__':
     cookies_str = os.getenv("COOKIES_STR")
     xianyuLive = XianyuLive(cookies_str, automation_mode=automation_mode)
     # 常驻进程
-    asyncio.run(xianyuLive.main())
+    try:
+        asyncio.run(xianyuLive.main())
+    except KeyboardInterrupt:
+        pass

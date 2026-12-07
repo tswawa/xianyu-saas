@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -108,7 +109,7 @@ def list_dead_letters(database, limit=100):
         raise ValueError("dead-letter limit is invalid")
     path = _database_path(database)
     uri = f"file:{path}?mode=ro"
-    with sqlite3.connect(uri, uri=True) as conn:
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         total = conn.execute(
             "SELECT COUNT(*) FROM inbound_events WHERE status = 'dead_letter'"
@@ -142,21 +143,22 @@ def requeue_dead_letter(database, event_key):
     path = _database_path(database)
     event_key = _validate_event_key(event_key)
     now = time.time()
-    with sqlite3.connect(path, timeout=10) as conn:
-        conn.execute("PRAGMA busy_timeout = 10000")
-        conn.execute("BEGIN IMMEDIATE")
-        cursor = conn.execute(
-            """
-            UPDATE inbound_events
-            SET status = 'pending', attempt_count = 0,
-                next_attempt_at = 0, last_error = NULL,
-                updated_at = ?, completed_at = NULL
-            WHERE event_key = ? AND status = 'dead_letter'
-            """,
-            (now, event_key),
-        )
-        if cursor.rowcount != 1:
-            raise RuntimeError("dead-letter event was not found")
+    with closing(sqlite3.connect(path, timeout=10)) as conn:
+        with conn:
+            conn.execute("PRAGMA busy_timeout = 10000")
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                """
+                UPDATE inbound_events
+                SET status = 'pending', attempt_count = 0,
+                    next_attempt_at = 0, last_error = NULL,
+                    updated_at = ?, completed_at = NULL
+                WHERE event_key = ? AND status = 'dead_letter'
+                """,
+                (now, event_key),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("dead-letter event was not found")
     return True
 
 
@@ -166,20 +168,21 @@ def discard_dead_letter(database, event_key, reason):
     if reason not in DISCARD_REASONS:
         raise ValueError("invalid discard reason")
     now = time.time()
-    with sqlite3.connect(path, timeout=10) as conn:
-        conn.execute("PRAGMA busy_timeout = 10000")
-        conn.execute("BEGIN IMMEDIATE")
-        cursor = conn.execute(
-            """
-            UPDATE inbound_events
-            SET status = 'completed', payload = '{}',
-                last_error = ?, updated_at = ?, completed_at = ?
-            WHERE event_key = ? AND status = 'dead_letter'
-            """,
-            (f"discarded:{reason}", now, now, event_key),
-        )
-        if cursor.rowcount != 1:
-            raise RuntimeError("dead-letter event was not found")
+    with closing(sqlite3.connect(path, timeout=10)) as conn:
+        with conn:
+            conn.execute("PRAGMA busy_timeout = 10000")
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                """
+                UPDATE inbound_events
+                SET status = 'completed', payload = '{}',
+                    last_error = ?, updated_at = ?, completed_at = ?
+                WHERE event_key = ? AND status = 'dead_letter'
+                """,
+                (f"discarded:{reason}", now, now, event_key),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("dead-letter event was not found")
     return True
 
 

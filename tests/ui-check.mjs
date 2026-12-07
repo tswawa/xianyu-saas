@@ -6094,13 +6094,13 @@ async function checkShopLifecycle(browser, baseUrl) {
   ];
   const username = fixtures.me.username;
   fixtures.resourceRowsByUser = { [username]: rows };
-  fixtures.version = { ...fixtures.version, version: "0.5.0" };
+  fixtures.version = { ...fixtures.version, version: "0.5.1" };
   const directory = path.join(resultRoot, "shop-lifecycle");
   fs.mkdirSync(directory, { recursive: true });
   const { page, evidence } = await desktopContractPage(browser, baseUrl);
   try {
     await desktopLogin(page, username);
-    await page.waitForFunction(() => document.querySelector("#versionBadgeButton")?.textContent.includes("0.5.0"));
+    await page.waitForFunction(() => document.querySelector("#versionBadgeButton")?.textContent.includes("0.5.1"));
     await openView(page, "shops");
     await page.waitForSelector("#shopResourcesBody .resource-total-uptime");
     assert.equal(await page.locator("#shopResourcesBody tr").count(), 4);
@@ -6139,7 +6139,7 @@ async function checkShopLifecycle(browser, baseUrl) {
     assert.equal(await page.locator("#homeResourceBody .resource-total-uptime").first().textContent(), "1天1小时");
     assert.equal(await page.locator("#homeResourceBody .resource-authorization-count").first().textContent(), "本版重授权 3 次");
     assertDesktopEvidence(evidence);
-    const proof = { ok: true, scope: "shop-lifecycle", version: "0.5.0", desktop_widths: [1920, 1440, 1366, 1280, 1024],
+    const proof = { ok: true, scope: "shop-lifecycle", version: "0.5.1", desktop_widths: [1920, 1440, 1366, 1280, 1024],
       cases: ["cumulative-kept-after-reauth", "current-process-independent", "authorization-age-independent", "legacy-count-since-version", "new-first-authorization", "paused-total-kept", "unknown-not-zero", "home-and-shops-consistent"],
       files: Object.fromEntries(["frontend/assets/app.js", "frontend/assets/app.css", "frontend/index.html"].map(name => [name, createHash("sha256").update(fs.readFileSync(path.join(repoRoot, name))).digest("hex")])) };
     fs.writeFileSync(path.join(directory, "results.json"), JSON.stringify(proof, null, 2));
@@ -6152,7 +6152,7 @@ async function checkShopLifecycle(browser, baseUrl) {
 
 async function checkReleaseNotice(browser, baseUrl) {
   const saved = { ...fixtures };
-  fixtures.version = { ...structuredClone(fixtures.version), version: "0.5.0" };
+  fixtures.version = { ...structuredClone(fixtures.version), version: "0.5.1" };
   fixtures.releaseNoticeRequired = true;
   fixtures.releaseNoticeAcknowledgements = new Map();
   fixtures.releaseNoticeReads = [];
@@ -6172,7 +6172,7 @@ async function checkReleaseNotice(browser, baseUrl) {
     });
     await desktopLogin(page, fixtures.me.username);
     await waitOpen();
-    assert.equal(await page.locator("#releaseNoticeVersion").textContent(), "v0.5.0");
+    assert.equal(await page.locator("#releaseNoticeVersion").textContent(), "v0.5.1");
     assert.equal(await page.locator("#releaseNoticeSubtitle").count(), 0, "removed promotional subtitle must not render or leave a placeholder");
     assert.equal(await page.locator("#releaseNoticeHighlights li").count(), 4);
     assert.match(await page.locator("#releaseNoticeDialog").innerText(), /电子商务交流群/);
@@ -6238,15 +6238,15 @@ async function checkReleaseNotice(browser, baseUrl) {
     pendingAck = null;
     await page.waitForSelector("#releaseNoticeDialog", { state: "hidden" });
     assert.equal(fixtures.releaseNoticeAckRequests.length, previousPosts + 1, "duplicate clicks send exactly one confirmation");
-    assert.deepEqual(fixtures.releaseNoticeAckRequests.at(-1).payload, { version: "0.5.0", acknowledged: true });
+    assert.deepEqual(fixtures.releaseNoticeAckRequests.at(-1).payload, { version: "0.5.1", acknowledged: true });
     await page.reload({ waitUntil: "networkidle" });
     assert.equal(await page.locator("#releaseNoticeDialog").isVisible(), false);
     assert.equal(await page.evaluate(() => Object.keys(localStorage).some(key => /release.*notice|notice.*ack/i.test(key))), false, "server acknowledgement is not a browser-only marker");
-    fixtures.version.version = "0.5.1";
+    fixtures.version.version = "0.5.2";
     fixtures.version.release_notes = '<img src=x onerror="window.__noticeInjected=true"> 新版本更新记录';
     await page.reload({ waitUntil: "networkidle" });
     await waitOpen();
-    assert.equal(await page.locator("#releaseNoticeVersion").textContent(), "v0.5.1");
+    assert.equal(await page.locator("#releaseNoticeVersion").textContent(), "v0.5.2");
     assert.match(await page.locator("#releaseNoticeNotes").textContent(), /新版本更新记录/);
     assert.equal(await page.locator("#releaseNoticeNotes img").count(), 0);
     assert.equal(await page.evaluate(() => window.__noticeInjected), undefined);
@@ -6262,7 +6262,7 @@ async function checkReleaseNotice(browser, baseUrl) {
     pendingAck = null;
     await page.waitForTimeout(200);
     assert.equal(await page.locator("#releaseNoticeDialog").isVisible(), true, "late previous-user confirmation cannot dismiss the new user's notice");
-    assert.equal(fixtures.releaseNoticeAcknowledgements.has("notice-second-owner:0.5.1"), false);
+    assert.equal(fixtures.releaseNoticeAcknowledgements.has("notice-second-owner:0.5.2"), false);
     secondTab = await page.context().newPage();
     await routeOfflineMock(secondTab, baseUrl, evidence.externalRequests);
     await secondTab.goto(baseUrl, { waitUntil: "networkidle" });

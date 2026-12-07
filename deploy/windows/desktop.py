@@ -22,10 +22,29 @@ for directory in (ROOT / "worker", ROOT / "backend"):
     sys.path.insert(0, str(directory))
 
 
+def _replace_file(source, destination):
+    delay = 0.01
+    for attempt in range(10):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in {5, 32} or attempt == 9:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2.0, 0.1)
+
+
 def _write_json(path, value):
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=True), encoding="utf-8")
-    os.replace(temporary, path)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=True), encoding="utf-8")
+        _replace_file(temporary, path)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _read_json(path):
@@ -73,37 +92,51 @@ def _child_stream(data, mode):
 
 def _run_child(mode):
     import _thread
+    import traceback
     from windows_runtime import watch_stop, wait_worker_gate, register_process
     wait_worker_gate()
     data = Path(os.environ["SAAS_DESKTOP_DATA_DIR"])
     stream = _child_stream(data, mode)
-    os.chdir(ROOT / ("worker" if mode == "worker" else "backend"))
-    if mode == "api":
-        import uvicorn
-        config = uvicorn.Config("app:app", host="127.0.0.1", port=int(os.environ["SAAS_DESKTOP_PORT"]),
-            access_log=False, log_level="info", loop="asyncio", use_colors=False, proxy_headers=False)
-        server = uvicorn.Server(config)
-        stop = watch_stop(lambda: setattr(server, "should_exit", True))
-        register_process()
-        server.run()
-    elif mode == "consumer":
-        import job_consumer
-        stop = watch_stop(_thread.interrupt_main)
-        register_process()
-        sys.argv = ["job_consumer"]
-        try:
+    try:
+        os.chdir(ROOT / ("worker" if mode == "worker" else "backend"))
+        if mode == "api":
+            import uvicorn
+            config = uvicorn.Config("app:app", host="127.0.0.1", port=int(os.environ["SAAS_DESKTOP_PORT"]),
+                access_log=False, log_level="info", loop="asyncio", use_colors=False, proxy_headers=False)
+            server = uvicorn.Server(config)
+            stop = watch_stop(lambda: setattr(server, "should_exit", True))
+            register_process()
+            server.run()
+        elif mode == "consumer":
+            import job_consumer
+            stop = watch_stop(_thread.interrupt_main)
+            register_process()
+            sys.argv = ["job_consumer"]
             job_consumer.main()
-        except KeyboardInterrupt:
-            pass
-    elif mode == "worker":
-        sys.path.insert(0, str(ROOT / "worker"))
-        sys.argv = [str(ROOT / "worker/main.py")]
-        try:
+        elif mode == "worker":
+            sys.path.insert(0, str(ROOT / "worker"))
+            sys.argv = [str(ROOT / "worker/main.py")]
             runpy.run_path(str(ROOT / "worker/main.py"), run_name="__main__")
-        except KeyboardInterrupt:
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    except Exception as error:
+        # Log unhandled child exceptions and exit cleanly instead of letting
+        # PyInstaller's windowed bootloader block the dead process on a popup.
+        try:
+            traceback.print_exception(error, file=stream)
+            stream.flush()
+        except OSError:
             pass
-    stream.close()
-    return 0
+        return 1
+    finally:
+        try:
+            stream.flush()
+            stream.close()
+        except OSError:
+            pass
 
 
 class LocalServer:
@@ -203,7 +236,7 @@ class LocalServer:
             raise RuntimeError("local API did not become ready")
         self._spawn("consumer")
         _write_json(self.data / "running.json", {"pid": os.getpid(), "identity": process_identity(os.getpid()),
-            "origin": self.origin, "instance": self.instance, "version": "0.5.0"})
+            "origin": self.origin, "instance": self.instance, "version": "0.5.1"})
         return self.origin + "/xianyu-saas/"
 
     def close(self):

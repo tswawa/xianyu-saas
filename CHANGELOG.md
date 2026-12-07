@@ -2,7 +2,26 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号按 [Semantic Versioning](https://semver.org/lang/zh-CN/) 管理。
 
-当前正式版本为 `0.5.0`。旧版更新记录保留供追溯。
+当前正式版本为 `0.5.1`（Windows 客户端修复版；Docker / Linux 服务端仍为 `0.5.0`）。旧版更新记录保留供追溯。
+
+## [0.5.1] - 2026-12-07
+
+> 本版本仅发布 Windows x64 本机独立版安装包，集中修复 Windows 客户端启动报错与监听偶发失效问题。Docker / Linux 服务端无需升级，继续使用 `0.5.0`。
+
+### 修复
+
+- **修复 Windows 启动 Worker 必现 `PermissionError` 崩溃**：`worker/auth_state.py` 写入授权状态后不再在 Windows 上对目录执行 `os.open(..., os.O_RDONLY)` 与 `os.fsync`，解决启动店铺时直接弹出 `Unhandled exception in script` 报错的问题。
+- **修复 Windows 监听偶发失效与假在线问题**：
+  - 加固 WebSocket 心跳循环：优先检测心跳超时（解决休眠唤醒后卡死）、发包增加超时限制、兼容系统时钟回拨，心跳异常时强制关闭/中止半开连接以立即触发重连。
+  - 加固 Token 刷新调度循环：瞬时异常后按退避继续重试，避免后台刷新任务静默退出；增加 `/reg` 注册响应校验，服务端拒绝注册时自动清 Token 重连。
+  - 为 Windows `os.replace` 原子替换增加共享锁（`WinError 5/32`）有界重试，并对非致命授权状态与 Cookie 持久化写入增加 `OSError` 保护，避免看板轮询或安全软件扫描瞬间打死 Worker。
+  - 子进程未捕获异常改为写入日志并立即以非零退出码退出，不再弹出阻塞式 PyInstaller 报错窗口导致控制面误判为“运行中”。
+- **修复 Windows 资料商品权限误判**：`delivery == "material"` 商品配置在 Windows 上改为校验 NTFS 私有文件 ACL（`windows_runtime.private_file`），修复原 `st_mode != 0o600` 恒不通过的问题。
+- **修复单文件版进程识别与 SQLite 句柄释放**：适配 PyInstaller `--onefile` 子进程各自 `_MEI*` 工作目录以修复资源采样与孤儿进程接管；修复 Windows 边界时间戳 `datetime.fromtimestamp` 报错并显式关闭 SQLite 连接句柄。
+
+### Windows 更新方式
+
+先从系统托盘退出旧版，再下载解压 `xianyu-saas-0.5.1-windows-x86_64.zip` 并双击 `Start-XianyuSaaS.cmd`。原有 `%LOCALAPPDATA%\XianyuSaaS` 数据、店铺和卡池自动保留。
 
 ## [0.5.0] - 2026-11-29
 

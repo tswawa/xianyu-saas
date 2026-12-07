@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Union
@@ -182,6 +183,22 @@ def _ensure_no_symlink_components(path: Path, root: Path) -> None:
             raise AccountStorageError("storage path must not be a symlink")
 
 
+def _replace_file(source: Path, destination: Path) -> None:
+    if os.name != "nt":
+        os.replace(source, destination)
+        return
+    delay = 0.01
+    for attempt in range(10):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in {5, 32} or attempt == 9:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2.0, 0.1)
+
+
 def _coerce_bytes(data, encoding: str = "utf-8") -> bytes:
     if isinstance(data, str):
         try:
@@ -287,7 +304,7 @@ class AccountStorage:
                 stream.flush()
                 os.fsync(stream.fileno())
             if replace_existing:
-                os.replace(temporary, target)
+                _replace_file(temporary, target)
             else:
                 # A same-directory hard link publishes the fsynced contents
                 # atomically without replacing a file created by another writer.

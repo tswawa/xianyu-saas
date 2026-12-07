@@ -1,11 +1,11 @@
 {
-  "version": "0.5.0",
+  "version": "0.5.1",
   "product_name": "闲鱼多店铺助手",
   "highlights": [
-    {"icon": "layers", "title": "Windows 本机独立版", "description": "本机运行客服与发货，无需 Python、Docker 或云服务器。"},
-    {"icon": "play", "title": "双击启动，托盘运行", "description": "解压后运行启动脚本，自动打开原工作台；托盘可重新打开或退出。"},
-    {"icon": "database", "title": "本地数据独立保存", "description": "账号、店铺、卡池和资料保存在用户目录，更换程序后继续使用。"},
-    {"icon": "layers", "title": "Windows 与 Linux 双端", "description": "新增 Windows x64 下载，保留 Linux 原生和 Docker 部署。"}
+    {"icon": "play", "title": "修复 Windows Worker 启动报错", "description": "修复 auth_state 目录 fsync 在 Windows 触发 PermissionError 导致店铺无法启动的问题。"},
+    {"icon": "layers", "title": "修复 Windows 监听偶发失效", "description": "加固心跳超时、半开连接强断、Token 刷新异常恢复与注册拒绝重连，并重试 Windows 文件替换竞争。"},
+    {"icon": "database", "title": "修复资料商品与本地运行细节", "description": "修复 Windows 资料类商品 0600 权限误判、单文件版进程采样识别及 SQLite 句柄释放问题。"},
+    {"icon": "layers", "title": "修复异常弹窗阻塞假在线", "description": "子进程未捕获异常改为记录日志并干净退出，不再弹出阻塞式脚本错误窗口。"}
   ],
   "community": {
     "group_name": "电子商务交流群",

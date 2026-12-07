@@ -341,7 +341,10 @@ class XianyuApis:
             finally:
                 self._collapse_duplicate_cookies(before)
                 if self._cookie_persist is not None:
-                    self._cookie_persist(self.session.cookies)
+                    try:
+                        self._cookie_persist(self.session.cookies)
+                    except OSError as exc:
+                        logger.warning("会话Cookie持久化临时失败 error={}", type(exc).__name__)
         try:
             payload = response.json()
         except (TypeError, ValueError) as exc:

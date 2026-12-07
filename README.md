@@ -137,14 +137,14 @@ AI 客服与规则客服分别控制启停。规则开启时先匹配关键词�
 
 ## 安装
 
-当前正式版为 **[0.5.0](https://github.com/tswawa/xianyu-saas/releases/tag/v0.5.0)**。选择一种部署方式即可。后续维护以 0.4.6 为起点，旧版请升级后使用。
+当前 Windows 本机独立版为 **[0.5.1](https://github.com/tswawa/xianyu-saas/releases/tag/v0.5.1)**（修复 Windows 客户端启动与监听稳定性问题），Docker / Linux 服务端为 **[0.5.0](https://github.com/tswawa/xianyu-saas/releases/tag/v0.5.0)**。选择一种部署方式即可。后续维护以 0.4.6 为起点，旧版请升级后使用。
 
 | 部署方式 | 下载 |
 | --- | --- |
 | Docker（推荐） | [源码安装包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.0/xianyu-saas-0.5.0-source.zip) |
 | Ubuntu x86_64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.0/xianyu-saas-0.5.0-linux-x86_64) |
 | Ubuntu ARM64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.0/xianyu-saas-0.5.0-linux-aarch64) |
-| Windows x64（本机独立版） | [Windows 启动包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.0/xianyu-saas-0.5.0-windows-x86_64.zip) |
+| Windows x64（本机独立版） | [Windows 启动包 (v0.5.1)](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.1/xianyu-saas-0.5.1-windows-x86_64.zip) |
 
 安装请使用上表文件。其他清单与签名由程序处理；GitHub 自动生成的 “Source code” 归档不是这里的源码安装包。
 

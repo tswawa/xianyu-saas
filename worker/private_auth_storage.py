@@ -43,6 +43,22 @@ def cookie_header(cookies):
     )
 
 
+def _replace_file(source, destination):
+    if os.name != "nt":
+        os.replace(source, destination)
+        return
+    delay = 0.01
+    for attempt in range(10):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in {5, 32} or attempt == 9:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2.0, 0.1)
+
+
 class PrivateAuthStorage:
     def __init__(self, state_dir):
         self.state_dir = os.path.abspath(state_dir)
@@ -136,7 +152,7 @@ class PrivateAuthStorage:
                 stream.write(content)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, target)
+            _replace_file(temporary, target)
             os.chmod(target, 0o600)
             if os.name != "nt":
                 directory = os.open(self.state_dir, os.O_RDONLY)
@@ -261,7 +277,7 @@ class PrivateAuthStorage:
                 json.dump(values, handle, ensure_ascii=True, separators=(",", ":"))
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary_path, self.short_cookie_path)
+            _replace_file(temporary_path, self.short_cookie_path)
             os.chmod(self.short_cookie_path, 0o600)
             if os.name != "nt":
                 directory_descriptor = os.open(self.state_dir, os.O_RDONLY)

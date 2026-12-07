@@ -231,10 +231,17 @@ def expected_worker(pid, python, main, cwd, data):
         if command[1] == "--worker":
             if os.environ.get("SAAS_DESKTOP_FROZEN") != "1":
                 return False
-        elif canonical(command[1]) != canonical(main):
-            return False
-        if canonical(process.cwd()) != canonical(cwd):
-            return False
+            actual_cwd = Path(process.cwd())
+            if canonical(actual_cwd) != canonical(cwd):
+                # Each frozen one-file child extracts its own _MEI* directory and
+                # chdirs into <MEIPASS>/worker, so its cwd differs from the API's.
+                if actual_cwd.name.casefold() != "worker" or not (actual_cwd / "main.py").is_file():
+                    return False
+        else:
+            if canonical(command[1]) != canonical(main):
+                return False
+            if canonical(process.cwd()) != canonical(cwd):
+                return False
         environment = process.environ()
         if canonical(environment.get("XIAN_YU_DATA_DIR", "")) != canonical(data):
             return False
@@ -358,7 +365,8 @@ def spawn_worker(command, *, env, cwd, log, memory_mib=None):
         win32job.AssignProcessToJobObject(job, int(process._handle))
         win32event.SetEvent(gate)
         psutil.Process(process.pid).resume()
-        if win32event.WaitForSingleObject(ready, 30_000) != win32event.WAIT_OBJECT_0:
+        ready_wait = win32event.WaitForMultipleObjects([ready, int(process._handle)], False, 30_000)
+        if ready_wait != win32event.WAIT_OBJECT_0:
             raise RuntimeError("local process did not register its runtime identity")
         identity_map.seek(0)
         hello = json.loads(identity_map.read(256).split(b"\0", 1)[0].decode("ascii"))

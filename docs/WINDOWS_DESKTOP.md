@@ -4,7 +4,7 @@
 
 ## 启动
 
-1. 下载并解压 `xianyu-saas-0.5.0-windows-x86_64.zip`。
+1. 下载并解压 `xianyu-saas-0.5.1-windows-x86_64.zip`。
 2. 双击 `Start-XianyuSaaS.cmd`，程序自动放入 `%LOCALAPPDATA%\Programs\XianyuSaaS`，创建桌面快捷方式并打开原工作台。
 3. 首次使用时创建本机管理员账号，再扫码接入闲鱼店铺。
 4. 后续可从桌面的 `XianyuSaaS` 快捷方式启动。

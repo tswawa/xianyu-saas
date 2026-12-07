@@ -143,11 +143,11 @@ def main():
     assert next(row for row in resources.json()["accounts"] if row["key"] == "default")["reauthorization_count"] == 1
     assert "fingerprint" not in resources.text and "account_ref" not in resources.text and "offline-" not in resources.text
     version = client.get("/api/version").json()
-    assert version["version"] == "0.5.0", version
+    assert version["version"] == "0.5.1", version
     package = json.loads((ROOT / "package.json").read_text())
     lock = json.loads((ROOT / "package-lock.json").read_text())
     assert package["version"] == lock["version"] == lock["packages"][""]["version"] == version["version"]
-    print("lifecycle API: successful reauthorization counts once, failed scans/saves and automatic checks do not count, transfer/new shop isolation, readonly resources and 0.5.0 metadata passed")
+    print("lifecycle API: successful reauthorization counts once, failed scans/saves and automatic checks do not count, transfer/new shop isolation, readonly resources and 0.5.1 metadata passed")
 
 
 if __name__ == "__main__":

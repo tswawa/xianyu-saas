@@ -551,6 +551,22 @@ def extract_product(card: dict, synced_at: str) -> dict | None:
     return product
 
 
+def _replace_file(source: str, destination: str) -> None:
+    if os.name != "nt":
+        os.replace(source, destination)
+        return
+    delay = 0.01
+    for attempt in range(10):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in {5, 32} or attempt == 9:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2.0, 0.1)
+
+
 def _atomic_json(path: str, payload: dict) -> None:
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".shop-sync-", dir=os.path.dirname(path))
@@ -560,7 +576,7 @@ def _atomic_json(path: str, payload: dict) -> None:
             file.flush()
             os.fsync(file.fileno())
         os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
+        _replace_file(temporary, path)
     except Exception:
         try:
             os.unlink(temporary)

@@ -108,7 +108,9 @@ class WindowsRuntimeContracts(unittest.TestCase):
     def test_actual_worker_private_settings_and_cookie_state_on_ntfs(self):
         sys.path.insert(0, str(ROOT / "worker"))
         import runpy
+        import threading
         from account_storage import AccountStorage
+        from auth_state import AuthStateStore
         from private_auth_storage import PrivateAuthStorage
         worker = runpy.run_path(str(ROOT / "worker/main.py"), run_name="offline_worker_contract")
         storage = AccountStorage(self.root / "tenants")
@@ -124,6 +126,113 @@ class WindowsRuntimeContracts(unittest.TestCase):
         auth.persist_short_cookies(values)
         self.assertEqual(auth.load_short_cookies(), values)
         self.assertTrue(self.runtime.private_file(directory / "mtop_cookies.json"))
+
+        # AuthStateStore writes atomically on Windows NTFS without opening the directory fd,
+        # and retries cleanly when another reader briefly holds auth_status.json open.
+        auth_state_path = directory / "auth_status.json"
+        store = AuthStateStore(str(auth_state_path))
+        written = store.update(phase="SESSION_VALID", session="VALID", failure_code="ok", needs_human=False)
+        self.assertEqual(written["phase"], "SESSION_VALID")
+        self.assertEqual(store.read()["phase"], "SESSION_VALID")
+        held = threading.Event()
+
+        def hold_reader():
+            fd = os.open(str(auth_state_path), os.O_RDONLY)
+            try:
+                held.set()
+                time.sleep(0.08)
+            finally:
+                os.close(fd)
+
+        reader = threading.Thread(target=hold_reader)
+        reader.start()
+        try:
+            self.assertTrue(held.wait(2))
+            updated = store.update(phase="WS_REGISTERED", websocket="REGISTERED", failure_code="ok", needs_human=False)
+            self.assertEqual(updated["phase"], "WS_REGISTERED")
+        finally:
+            reader.join(timeout=2)
+
+        # Real XianyuLive initialization + private material product loading on Windows NTFS.
+        storage.write_text(1, "default", "redeem_codes.json", "[]")
+        storage.write_text(1, "default", "pan_links.json", '{"links": []}')
+        storage.write_text(1, "default", "reply_rules.json", '{"version": 1, "rules": []}')
+        products_path = storage.write_text(
+            1,
+            "default",
+            "products_config.json",
+            json.dumps({
+                "types": [
+                    {
+                        "id": "win-material",
+                        "item_ids": ["100001"],
+                        "delivery": "material",
+                        "payload": "SYNTHETIC-WINDOWS-MATERIAL-BODY",
+                    }
+                ]
+            }),
+        )
+        agent = worker["XianyuLive"](
+            "unb=100001; cookie2=synthetic-offline",
+            data_dir=str(directory),
+            products_config_path=str(products_path),
+            automation_mode="rules",
+        )
+        self.assertEqual(agent.classify_item("100001")["delivery"], "material")
+        self.assertEqual(agent.auth_snapshot["phase"], "SESSION_VALID")
+
+    def test_expected_worker_accepts_frozen_meipass_worker_cwd(self):
+        from unittest.mock import patch
+        meipass_worker = self.root / "_MEI999999" / "worker"
+        meipass_worker.mkdir(parents=True)
+        (meipass_worker / "main.py").write_text("# frozen worker fixture\n", encoding="utf-8")
+
+        class FakeProcess:
+            def __init__(self, cwd, env):
+                self._cwd = str(cwd)
+                self._env = dict(env)
+
+            def cmdline(self):
+                return [sys.executable, "--worker"]
+
+            def cwd(self):
+                return self._cwd
+
+            def environ(self):
+                return dict(self._env)
+
+            def is_running(self):
+                return True
+
+        env = {"XIAN_YU_DATA_DIR": str(self.data)}
+        with patch.dict(os.environ, {"SAAS_DESKTOP_FROZEN": "1"}):
+            with patch.object(self.runtime.psutil, "Process", return_value=FakeProcess(meipass_worker, env)):
+                self.assertTrue(
+                    self.runtime.expected_worker(
+                        os.getpid(), sys.executable, str(self.code / "main.py"), str(self.code), str(self.data)
+                    )
+                )
+            with patch.object(self.runtime.psutil, "Process", return_value=FakeProcess(self.root / "foreign", env)):
+                self.assertFalse(
+                    self.runtime.expected_worker(
+                        os.getpid(), sys.executable, str(self.code / "main.py"), str(self.code), str(self.data)
+                    )
+                )
+
+    def test_desktop_run_child_logs_unhandled_worker_error_without_raising(self):
+        import importlib.util
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location("desktop_under_test", ROOT / "deploy/windows/desktop.py")
+        desktop = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(desktop)
+        child_log = self.root / "child-worker.log"
+        with patch.dict(
+            os.environ,
+            {"SAAS_DESKTOP_DATA_DIR": str(self.root), "SAAS_DESKTOP_LOG_FILE": str(child_log)},
+        ), patch.object(desktop.runpy, "run_path", side_effect=RuntimeError("synthetic_worker_boom")):
+            exit_code = desktop._run_child("worker")
+        self.assertEqual(exit_code, 1)
+        self.assertIn("synthetic_worker_boom", child_log.read_text(encoding="utf-8"))
 
     def test_directory_handle_reads_and_removes_only_regular_file(self):
         path = self.data / "image.png"

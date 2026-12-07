@@ -6,8 +6,20 @@ import math
 import re
 import stat
 import time
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timedelta
 from loguru import logger
+
+
+def _format_local_timestamp(ts):
+    value = float(ts)
+    try:
+        return datetime.fromtimestamp(value).isoformat()
+    except (OSError, OverflowError, ValueError):
+        # Windows CRT rejects negative or near-epoch timestamps in localtime();
+        # anchor at a valid local date and apply the exact second delta.
+        anchor = 86400.0
+        return (datetime.fromtimestamp(anchor) + timedelta(seconds=value - anchor)).isoformat()
 
 
 def stable_ref(value):
@@ -346,7 +358,12 @@ class ChatContextManager:
         if db_dir:
             os.chmod(db_dir, 0o700)
 
-        conn = sqlite3.connect(self.db_path, timeout=10)
+        with closing(sqlite3.connect(self.db_path, timeout=10)) as conn:
+            self._init_db_schema(conn)
+        os.chmod(self.db_path, 0o600)
+        logger.info("聊天历史数据库初始化完成")
+
+    def _init_db_schema(self, conn):
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA busy_timeout = 10000")
         cursor = conn.cursor()
@@ -510,9 +527,9 @@ class ChatContextManager:
               'assistant_cancelled', 'assistant_no_reply'
           )
         ''')
-        cutoff = datetime.fromtimestamp(
+        cutoff = _format_local_timestamp(
             self.now_fn() - self.OUTCOME_RETENTION_SECONDS
-        ).isoformat()
+        )
         cursor.execute(
             """
             DELETE FROM assistant_outcomes
@@ -578,19 +595,16 @@ class ChatContextManager:
         ''')
 
         conn.commit()
-        conn.close()
-        os.chmod(self.db_path, 0o600)
-        logger.info("聊天历史数据库初始化完成")
 
 
 
     def _now_iso(self):
-        return datetime.fromtimestamp(self.now_fn()).isoformat()
+        return _format_local_timestamp(self.now_fn())
 
     def _prune_assistant_outcomes(self, conn, now):
-        cutoff = datetime.fromtimestamp(
+        cutoff = _format_local_timestamp(
             now - self.OUTCOME_RETENTION_SECONDS
-        ).isoformat()
+        )
         conn.execute(
             """
             DELETE FROM assistant_outcomes
@@ -1019,7 +1033,7 @@ class ChatContextManager:
         if reply_id < 1 or part_index < 0 or not sender_id:
             raise ValueError("manual reply acknowledgement is invalid")
         now = float(self.now_fn())
-        timestamp = datetime.fromtimestamp(now).isoformat()
+        timestamp = _format_local_timestamp(now)
         conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row
         try:
@@ -1290,16 +1304,17 @@ class ChatContextManager:
             return False
         if not math.isfinite(observed_at) or observed_at < 0:
             return False
-        with sqlite3.connect(self.db_path, timeout=10) as conn:
-            cursor = conn.execute(
-                """INSERT INTO conversation_peer_names(chat_id, peer_id, nickname, observed_at)
-                   VALUES (?, ?, ?, ?)
-                   ON CONFLICT(chat_id, peer_id) DO UPDATE
-                   SET nickname=excluded.nickname, observed_at=excluded.observed_at
-                   WHERE excluded.observed_at >= conversation_peer_names.observed_at""",
-                (chat_id, peer_id, nickname, observed_at),
-            )
-            return cursor.rowcount == 1
+        with closing(sqlite3.connect(self.db_path, timeout=10)) as conn:
+            with conn:
+                cursor = conn.execute(
+                    """INSERT INTO conversation_peer_names(chat_id, peer_id, nickname, observed_at)
+                       VALUES (?, ?, ?, ?)
+                       ON CONFLICT(chat_id, peer_id) DO UPDATE
+                       SET nickname=excluded.nickname, observed_at=excluded.observed_at
+                       WHERE excluded.observed_at >= conversation_peer_names.observed_at""",
+                    (chat_id, peer_id, nickname, observed_at),
+                )
+                return cursor.rowcount == 1
 
     def set_customer_conversation_scope(self, chat_id, item_id, account_ref, scope, checked_at=None):
         """Persist verified conversation ownership without modifying message history."""
@@ -1313,19 +1328,20 @@ class ChatContextManager:
         checked_at = float(self.now_fn() if checked_at is None else checked_at)
         if not math.isfinite(checked_at) or checked_at < 0:
             raise ValueError("invalid conversation scope timestamp")
-        with sqlite3.connect(self.db_path, timeout=10) as conn:
-            conn.execute(
-                """INSERT INTO customer_conversation_scope(chat_id, item_id, account_ref, scope, checked_at)
-                   VALUES (?, ?, ?, ?, ?)
-                   ON CONFLICT(chat_id) DO UPDATE SET item_id=excluded.item_id,
-                       account_ref=excluded.account_ref, scope=excluded.scope, checked_at=excluded.checked_at""",
-                (chat_id, item_id, account_ref, scope, checked_at),
-            )
+        with closing(sqlite3.connect(self.db_path, timeout=10)) as conn:
+            with conn:
+                conn.execute(
+                    """INSERT INTO customer_conversation_scope(chat_id, item_id, account_ref, scope, checked_at)
+                       VALUES (?, ?, ?, ?, ?)
+                       ON CONFLICT(chat_id) DO UPDATE SET item_id=excluded.item_id,
+                           account_ref=excluded.account_ref, scope=excluded.scope, checked_at=excluded.checked_at""",
+                    (chat_id, item_id, account_ref, scope, checked_at),
+                )
 
     def get_customer_conversation_scope(self, chat_id, item_id, account_ref):
         """Return a scope only for the same shop identity and current item."""
         try:
-            with sqlite3.connect(self.db_path, timeout=10) as conn:
+            with closing(sqlite3.connect(self.db_path, timeout=10)) as conn:
                 conn.row_factory = sqlite3.Row
                 row = conn.execute(
                     """SELECT chat_id, item_id, account_ref, scope, checked_at

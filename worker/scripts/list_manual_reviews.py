@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -74,7 +75,7 @@ def _query_reviews(database, limit=100):
     if not database_path.is_file():
         raise RuntimeError("delivery database does not exist")
     uri = f"file:{database_path}?mode=ro"
-    with sqlite3.connect(uri, uri=True) as conn:
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         total_open = conn.execute(
             "SELECT COUNT(*) FROM manual_reviews WHERE status = 'open'"
