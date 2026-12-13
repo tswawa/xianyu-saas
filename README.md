@@ -302,7 +302,6 @@ docs/       部署、使用与架构文档
 
 - GitHub 项目与反馈：[tswawa/xianyu-saas](https://github.com/tswawa/xianyu-saas)
 - QQ 电子商务交流群：**1125134674**，互相交流学习。
-- 微信公众号 ID：**tswawa9595**。
 
 
 
