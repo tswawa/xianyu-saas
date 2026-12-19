@@ -1,0 +1,49 @@
+.model-profiles,
+.model-profiles .mp-controls,
+.model-profiles .mp-usage {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+.model-profiles,
+.model-profiles .mp-usage {
+  border-top: 1px solid var(--line);
+  padding-top: 18px;
+}
+.model-profiles .mp-controls { margin: 0; padding: 0; border: 0; }
+.model-profiles .mp-controls:disabled { opacity: .7; }
+.model-profiles .mp-usage { margin-top: 6px; }
+.model-profiles h3 { margin: 0; font-size: 15px; }
+.model-profiles p,
+.model-profiles small { display: block; margin: 0; color: var(--ink-soft); font-size: 12px; line-height: 1.65; }
+.model-profiles .mp-status:empty { display: none; }
+.model-profiles strong { font-size: 13px; overflow-wrap: anywhere; }
+.model-profiles .mp-row,
+.model-profiles .mp-actions,
+.model-profiles .mp-backup { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.model-profiles .mp-row { justify-content: space-between; }
+.model-profiles .mp-profile { padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-md); }
+.model-profiles .mp-identity { min-width: 0; flex: 1 1 190px; overflow-wrap: anywhere; }
+.model-profiles .mp-backup { align-items: flex-end; }
+.model-profiles .mp-backup label { min-width: 0; flex: 1 1 220px; }
+.model-profiles .mp-summary,
+.model-profiles .mp-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.model-profiles .mp-summary > div,
+.model-profiles .mp-stats > div,
+.model-profiles .mp-tip { padding: 12px; border-radius: var(--radius-md); background: var(--surface-soft); overflow-wrap: anywhere; }
+.model-profiles .mp-tip,
+.model-profiles .mp-stats > div:first-child { background: var(--yellow-light); }
+.model-profiles .mp-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.model-profiles .mp-stats strong { font-size: 18px; font-variant-numeric: tabular-nums; }
+.model-profiles .mp-table { min-width: 0; overflow-x: auto; }
+.model-profiles table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.model-profiles th,
+.model-profiles td { text-align: right; padding: 9px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.model-profiles th { color: var(--ink-soft); background: var(--surface-soft); }
+.model-profiles tr > :first-child { text-align: left; max-width: 220px; white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .model-profiles .mp-summary { grid-template-columns: minmax(0, 1fr); }
+  .model-profiles .mp-stats > div { padding: 8px; }
+  .model-profiles .mp-stats strong { font-size: 15px; }
+  .model-profiles .mp-backup button { width: 100%; }
+}

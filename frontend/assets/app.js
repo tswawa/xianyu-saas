@@ -4,7 +4,7 @@
 
   const API_PREFIX = "/xianyu-saas";
   const QR_LOGIN_POLL_MS = 1500;
-  const ASSET_VERSION = "20261130-01";
+  const ASSET_VERSION = "20261219-01";
   const AI_TEXT_PLACEHOLDERS = new Set(["无", "暂无", "没有", "未填写", "待填写", "待补充", "占位", "n/a", "na", "none", "null", "todo", "tbd"]);
   const ICONS = API_PREFIX + "/assets/icons.svg?v=" + ASSET_VERSION + "#";
   // 旧版视图 key → 新版视图 key（历史会话/书签兜底）。
@@ -235,7 +235,8 @@
   function domainView(view) {
     const normalized = normalizeView(view);
     if (["chat", "ai-config", "auto-reply", "common-service"].includes(normalized)) return "chat";
-    if (["goods", "templates", "cards"].includes(normalized)) return "goods";
+    if (["goods", "templates", "cards", "product-actions"].includes(normalized)) return "goods";
+    if (["trades", "ratings", "refunds"].includes(normalized)) return "orders";
     if (normalized === "settings" || normalized === "docs") return "settings";
     if (normalized === "ops") return "ops";
     return normalized;
@@ -381,7 +382,8 @@
   function resetAccountInboxState({ restorePreferences = false } = {}) {
     state.conversations = [];
     state.messages = [];
-    state.messageSearch = "";
+    setChatSearch(false);
+    $(".chat-layout")?.classList.remove("is-chat-open");
     state.messageMatchCount = 0;
     if (state.messageSearchTimer) window.clearTimeout(state.messageSearchTimer);
     if (state.inboxSearchTimer) window.clearTimeout(state.inboxSearchTimer);
@@ -668,6 +670,7 @@
     unavailable: ["服务不可用", "badge-red", "模型服务暂不可用，请稍后重试"],
     service_unavailable: ["服务不可用", "badge-red", "模型服务暂不可用，请稍后重试"],
     invalid_response: ["响应无效", "badge-red", "模型服务返回了无法识别的响应"],
+    output_truncated: ["输出不完整", "badge-amber", "模型输出已达上限，未生成完整答复，请检查模型的思考设置或输出额度"],
     response_invalid: ["响应无效", "badge-red", "模型服务返回了无法识别的响应"],
   };
 
@@ -1067,16 +1070,6 @@
     }).join("");
   }
 
-  function renderAiVersions() {
-    const host = $("#aiKnowledgeVersions");
-    if (!host) return;
-    const versions = Array.isArray(state.ai?.versions) ? state.ai.versions : [];
-    host.innerHTML = versions.length ? versions.slice(0, 8).map((version) => {
-      const label = version.label || version.status || (version.revision != null ? "版本 " + version.revision : "历史版本");
-      return '<span class="knowledge-version-item">' + esc(label) + (version.updated_at ? " · " + esc(formatDate(version.updated_at)) : "") + "</span>";
-    }).join("") : "";
-  }
-
   function renderAiTemplates() {
     const host = $("#aiTemplateList");
     if (!host) return;
@@ -1341,13 +1334,9 @@
     const productGeneration = Number(state.ai.productGeneration || 0);
     const generation = ++state.ai.knowledgeGeneration;
     const basePath = "/api/bot/ai/products/" + encodeURIComponent(selected);
-    const [knowledge, versions] = await Promise.all([
-      accountScopedApi(context, basePath + "/knowledge"),
-      accountScopedApi(context, basePath + "/versions").catch(() => ({ versions: [] })),
-    ]);
+    const knowledge = await accountScopedApi(context, basePath + "/knowledge");
     if (!state.me || !accountContextMatches(context) || generation !== state.ai.knowledgeGeneration || productGeneration !== Number(state.ai.productGeneration || 0) || selected !== state.ai.selectedItemId) return;
     state.ai.knowledge = knowledge?.knowledge || knowledge || null;
-    state.ai.versions = Array.isArray(versions?.versions) ? versions.versions : [];
     state.ai.generatedKnowledge = null;
     state.ai.extractionGeneration += 1;
     renderAiKnowledgeEditor();
@@ -1539,6 +1528,7 @@
       renderAiConfigSummary();
       updateOpsConnectionBadge();
       formMessage("#aiConnectionMessage", unchanged ? "统一模型连接已保存，供本人各功能使用" : "已保存提交的连接；编辑区仍有未保存修改", true);
+      if (state.view === "settings") syncShopPanel();
     } catch (error) {
       if (state.settingsAi === settings && state.me) {
         settings.verificationToken = "";
@@ -1577,7 +1567,8 @@
       renderSettingsAiPanel();
       renderAiConfigSummary();
       updateOpsConnectionBadge();
-      formMessage("#aiConnectionMessage", "统一模型密钥与连接已删除", true);
+      formMessage("#aiConnectionMessage", "统一模型连接已删除，已备份的方案请在下方单独管理", true);
+      if (state.view === "settings") syncShopPanel();
     } catch (error) {
       if (state.settingsAi === settings && state.me) formMessage("#aiConnectionMessage", error.message || "删除失败，请重试");
     } finally {
@@ -3030,6 +3021,7 @@
   }
 
   function clearSession(showMessage = true) {
+    resetShopPanels();
     resetReleaseNotice();
     resetPlatformUpdates();
     resetQrLogin();
@@ -3112,7 +3104,7 @@
       if (el) { el.textContent = ""; el.className = "resources-message"; }
     });
     [
-      "homeStatCards", "homeProductGrid", "homeOrderList", "attentionList", "shopAccountsPanelList",
+      "homeStatCards", "homeBusiness", "handledList", "homeProductGrid", "homeOrderList", "attentionList", "shopAccountsPanelList",
       "productGrid", "conversationItems", "chatMessages", "orderList", "ordersStatusTabs", "replyRuleList",
       "templateGrid", "cardsStats", "cardsList", "analyticsCards", "analyticsChart",
       "homeResourceBody", "shopResourcesBody",
@@ -3210,6 +3202,7 @@
       };
     }
     resetManualReplyContext();
+    resetShopPanels();
     state.activeAccountKey = key;
     state.accountEpoch += 1;
     resetOpsState();
@@ -3265,7 +3258,7 @@
     state.templateEditor = { editingId: "", productIds: [] };
     state.cardsEditor = { editingId: "", mode: "import" };
     const preserveViews = new Set(["shops", "orders", "settings", "ops", "goods", "templates", "cards", "auto-reply", "chat", "ai-config", "common-service"]);
-    const returnView = preserveViews.has(state.view) ? state.view : "home";
+    const returnView = preserveViews.has(state.view) || Object.hasOwn(extraPanels, state.view) ? state.view : "home";
     renderAccountSwitcher();
     renderOverview();
     renderChat();
@@ -3275,7 +3268,9 @@
     renderAnalytics();
     showView(returnView, true);
     try {
-      await refreshState();
+      // showView already starts this shop's session load. A second load can
+      // invalidate a prompt submitted while the other panels are refreshing.
+      await refreshState({ refreshOps: false });
       if (!accountContextMatches(context)) return;
       showToast("已切换到「" + accountLabel(account) + "」");
     } catch (error) {
@@ -3470,6 +3465,7 @@
       { view: "chat", label: "智能客服", icon: "message-square-text" },
       { view: "goods", label: "商品与发货", icon: "box" },
       { view: "orders", label: "订单管理", icon: "package-check" },
+      { view: "notifications", label: "消息通知", icon: "bell" },
       { view: "ops", label: "智能运维", icon: "sparkles" },
     ];
     $("#sideNav").innerHTML = items.map((item) => (
@@ -3584,6 +3580,7 @@
         delivery,
         configured,
         enabled,
+        advanced: item.advanced === true,
         templateId,
         filterCategory,
       };
@@ -3625,6 +3622,10 @@
     if (info.configured && info.enabled && info.delivery !== "conflict" && !state.bot?.running) {
       return '<span class="badge badge-amber">自动发货未启动</span>';
     }
+    if (info.advanced && info.delivery !== "conflict") {
+      const label = { sku: "按规格发货", template: "模板发货", api: "API 发货", image: "图片发货" }[info.delivery] || "发货规则";
+      return info.enabled ? `<span class="badge badge-green">${label}</span>` : '<span class="badge badge-amber">发货已暂停</span>';
+    }
     if (info.delivery === "pan") {
       return info.enabled
         ? '<span class="badge badge-green">网盘自动发货</span>'
@@ -3650,6 +3651,9 @@
   }
 
   function renderProductActions(product, itemId, info) {
+    if (info.advanced) {
+      return `<button class="button button-secondary button-compact" type="button" data-advanced-item="${esc(itemId)}">编辑发货规则</button>`;
+    }
     if (info.delivery === "pan" || info.delivery === "redeem") {
       return '<button class="button button-secondary button-compact" type="button" data-view="templates" aria-label="查看' + esc(product.title || "未命名商品") + '的发货模板"><span>查看发货模板</span></button>';
     }
@@ -4517,10 +4521,6 @@
     };
   }
 
-  function attentionPendingTotal() {
-    return (Array.isArray(state.attention) ? state.attention : []).filter((item) => !item?.resolved).length;
-  }
-
   function attentionCopy(item) {
     const code = !item?.kind || item.kind === "shop_account" ? item?.error_code || item?.code : "";
     const requestStatus = ["risk_control", "risk_cooldown", "verification_required"].includes(code);
@@ -4545,24 +4545,18 @@
   function renderAttention() {
     const panel = $("#attentionPanel");
     const list = $("#attentionList");
-    const footer = $("#attentionFooter");
-    if (!panel || !list) return;
+    const handled = $("#handledAlerts");
+    if (!panel || !list || !handled) return;
     const allItems = (Array.isArray(state.attention) ? state.attention : [])
       .filter((item) => item && typeof item === "object" && item.id);
-    const pendingTotal = attentionPendingTotal();
-    panel.hidden = false;
-    text("#attentionCount", pendingTotal);
-    const count = $("#attentionCount");
-    if (count) count.className = "badge " + (pendingTotal ? "badge-red" : "badge-green");
-    if (footer) {
-      footer.hidden = true;
-      footer.innerHTML = "";
-    }
-    if (!allItems.length) {
-      list.innerHTML = '<div class="attention-empty">当前没有需要处理的事项</div>';
-      return;
-    }
-    list.innerHTML = allItems.map((item) => {
+    const pending = allItems.filter(item => !item.resolved);
+    const resolvedItems = allItems.filter(item => item.resolved);
+    panel.hidden = !pending.length;
+    text("#attentionCount", pending.length);
+    handled.hidden = !resolvedItems.length;
+    if (handled.hidden) handled.open = false;
+    handled.querySelector("summary").textContent = `已处理 ${resolvedItems.length} 项`;
+    const renderRow = (item) => {
       const copy = attentionCopy(item);
       const resolved = Boolean(item.resolved);
       const icon = resolved ? "circle-check" : copy.tone === "error" ? "circle-alert" : "clock";
@@ -4577,7 +4571,9 @@
           '<button class="button attention-status-button' + (resolved ? " is-resolved" : "") + '" type="button" data-attention-toggle="' + esc(item.id) + '" aria-pressed="' + String(resolved) + '" aria-label="' + (resolved ? "恢复为待处理" : "标记为已处理") + '">' + statusIcon + '<span>' + (resolved ? "已处理" : "待处理") + '</span></button>' +
         '</div>' +
       '</div>';
-    }).join("");
+    };
+    list.innerHTML = pending.map(renderRow).join("");
+    $("#handledList").innerHTML = resolvedItems.map(renderRow).join("");
   }
 
   async function toggleAttentionResolution(attentionId, button) {
@@ -4656,13 +4652,13 @@
       });
     }
     const buckets = Array.isArray(state.trendAnalytics?.buckets) ? state.trendAnalytics.buckets : [];
-    const emptyNote = chart.parentElement?.querySelector(".chart-empty") || null;
-    if (!buckets.length) {
-      chart.innerHTML = "";
-      if (emptyNote) emptyNote.hidden = false;
+    const card = chart.closest(".overview-trend-card");
+    card.hidden = state.trendPeriod === 1 || !buckets.some(b =>
+      Number(b?.buyer_messages_total ?? b?.messages_total) > 0 || Number(b?.auto_replies_total) > 0);
+    if (card.hidden) {
+      chart.replaceChildren();
       return;
     }
-    if (emptyNote) emptyNote.hidden = true;
     const peak = Math.max(
       ...buckets.map((b) => Math.max(Number(b?.buyer_messages_total ?? b?.messages_total ?? 0), Number(b?.auto_replies_total || 0))),
       1
@@ -4692,21 +4688,63 @@
     renderAnalyticsChart();
   }
 
+  let trendRequest = 0;
+
+  function renderBusiness(data, period) {
+    const host = $("#homeBusiness");
+    const shops = Array.isArray(data?.shops) ? data.shops : [];
+    const current = shops.find(shop => shop.key === state.activeAccountKey);
+    host.hidden = !current;
+    host.replaceChildren();
+    if (!current) return;
+    const periodLabel = period === 1 ? "今日" : `近 ${period} 天`;
+    const money = value => value == null ? "—" : `¥${value}`;
+    const metric = (label, value) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`;
+    const metrics = [];
+    const hasOrders = !!current.last_success;
+    const notes = [];
+    if (hasOrders) {
+      metrics.push(metric("成交额", money(current.revenue)), metric("成交订单", current.count),
+        metric("售出件数", current.quantity), metric("退款金额", current.unknown_refund_amounts ? "—" : money(current.refunded_amount)));
+      if (current.coverage !== "ok") notes.push("上次同步");
+      if (current.missing_amount || current.undated) notes.push("部分订单缺少时间或金额");
+    }
+    if (current.exposures != null) metrics.push(metric("曝光量", current.exposures));
+    if (current.views != null) metrics.push(metric("浏览量", current.views));
+    const compare = shops.filter(shop => shop.last_success);
+    const ranking = Array.isArray(current.products) ? current.products : [];
+    const rows = (title, groups) => `<details><summary>${title}</summary><ol>${groups.map(([name, units, amount]) =>
+      `<li><span>${esc(name)}</span><span>${esc(units)}</span><strong>${esc(money(amount))}</strong></li>`).join("")}</ol></details>`;
+    const detail = (ranking.length ? rows("商品销量", ranking.map(p => [p.title, `${p.quantity} 件`, p.revenue])) : "") +
+      (compare.length > 1 ? rows("店铺对比", compare.map(shop => [shop.name, `${shop.count} 单`, shop.revenue])) : "");
+    host.innerHTML = `<div class="section-title"><h2><svg class="icon section-icon"><use href="${ICONS}bar-chart-2"></use></svg>经营分析</h2>` +
+      `<span class="eyebrow">${esc([periodLabel, ...notes].join(" · "))}</span>` +
+      `<button type="button" class="text-link" data-view="trades">${hasOrders ? "平台订单" : "去同步订单"}</button></div>` +
+      (metrics.length ? `<dl class="home-metrics">${metrics.join("")}</dl>` : "") +
+      (detail ? `<div class="home-breakdowns">${detail}</div>` : "");
+  }
+
   async function loadTrendAnalytics(period = state.trendPeriod) {
     const context = captureAccountContext();
-    const p = Number(period) === 30 ? 30 : 7;
+    const request = ++trendRequest;
+    const p = [1, 7, 30].includes(Number(period)) ? Number(period) : 7;
+    if (p !== state.trendPeriod) {
+      state.trendAnalytics = null;
+      renderBusiness(null, p);
+    }
     state.trendPeriod = p;
     state.analyticsPeriod = p;
-    try {
-      const data = await api("/api/bot/analytics?period=" + p);
-      if (!accountContextMatches(context)) return null;
-      state.trendAnalytics = data || null;
-      state.analyticsPage = data || null;
-      renderAnalyticsChart();
-      return data;
-    } catch {
-      return null;
-    }
+    renderAnalyticsChart();
+    const [data, business] = await Promise.all([
+      p === 1 ? null : api("/api/bot/analytics?period=" + p).catch(() => null),
+      api("/api/bot/trades/analytics?days=" + p).catch(() => null),
+    ]);
+    if (request !== trendRequest || !accountContextMatches(context)) return null;
+    state.trendAnalytics = data;
+    state.analyticsPage = data;
+    renderAnalyticsChart();
+    renderBusiness(business, p);
+    return data;
   }
 
   async function loadTodayAnalytics(epoch = state.accountEpoch) {
@@ -5222,39 +5260,56 @@
     });
   }
 
+  function buyerName(conversation) {
+    return String(conversation?.buyer_label || "买家咨询").replace(/^买家\s*·\s*/, "").trim() || "买家咨询";
+  }
+
+  function buyerAvatar(conversation) {
+    const name = buyerName(conversation);
+    const seed = Array.from(String(conversation.chat_id)).reduce((a, c) => (a * 31 + c.codePointAt(0)) % 5, 0);
+    const initial = /^\d+$/.test(name) ? name.slice(-2) : Array.from(name)[0];
+    return `<span class="conversation-avatar avatar-${seed}" aria-hidden="true">${esc(initial)}</span>`;
+  }
+
+  function setChatSearch(open) {
+    const bar = $("#chatHistorySearch");
+    bar.hidden = !open;
+    $("#chatSearchToggle").setAttribute("aria-expanded", String(open));
+    if (open) {
+      $("#chatMessageSearch").focus();
+    } else {
+      clearTimeout(state.messageSearchTimer);
+      state.messageSearchTimer = 0;
+      state.messageSearch = "";
+      state.messageMatchCount = 0;
+      $("#chatMessageSearch").value = "";
+    }
+  }
+
   function renderInboxControls() {
     const search = $("#conversationSearch");
     const clear = $("#clearConversationSearch");
-    const category = $("#conversationCategory");
     if (search && search.value !== String(state.inbox?.search || "")) search.value = state.inbox?.search || "";
     if (clear) clear.hidden = !String(state.inbox?.search || "").trim();
-    if (category && category.value !== String(state.inbox?.filter || "all")) category.value = state.inbox?.filter || "all";
     $$("[data-inbox-filter]").forEach((button) => {
       const active = button.dataset.inboxFilter === (state.inbox?.filter || "all");
       button.classList.toggle("is-active", active);
       button.setAttribute("aria-pressed", String(active));
     });
     const unread = (state.conversations || []).filter(conversationUnread).length;
-    const count = $("#conversationUnreadCount");
-    const filterCount = $("#conversationUnreadFilterCount");
-    if (count) {
-      count.hidden = unread < 1;
-      count.textContent = String(unread);
-    }
-    if (filterCount) filterCount.textContent = String(unread);
+    text("#conversationUnreadFilterCount", unread || "");
     const needsHumanTotal = Number(
       state.inbox?.needsHumanTotal !== undefined
         ? state.inbox.needsHumanTotal
         : (state.conversations || []).filter((item) => item?.needs_human).length
     );
-    const needsHumanFilterCount = $("#conversationNeedsHumanFilterCount");
-    if (needsHumanFilterCount) needsHumanFilterCount.textContent = String(needsHumanTotal);
+    text("#conversationNeedsHumanFilterCount", needsHumanTotal || "");
   }
 
   function renderConversations() {
     const list = $("#conversationItems");
     const conversations = filteredConversations();
-    text("#conversationCount", conversations.length);
+    text("#conversationCount", state.inbox.filter === "all" && conversations.length ? conversations.length : "");
     renderInboxControls();
     if (!conversations.length) {
       const hasAny = (state.conversations || []).length > 0;
@@ -5270,16 +5325,27 @@
       list.innerHTML = '<div class="conversation-empty">' + esc(copy) + "</div>";
       return;
     }
-    list.innerHTML = conversations.map((conversation) => {
+    const today = new Date().toDateString();
+    const markup = conversations.map((conversation) => {
       const active = conversation.chat_id === state.selectedChatId;
       const unread = conversationUnread(conversation);
       const takeover = conversationTakeover(conversation);
       const needsHuman = Boolean(conversation.needs_human);
-      return '<button class="conversation-item' + (active ? " is-active" : "") + (unread ? " is-unread" : "") + '" type="button" data-chat-id="' + esc(conversation.chat_id) + '" aria-label="' + esc((conversation.buyer_label || "买家咨询") + (needsHuman ? "，待人工" : "") + (unread ? "，未读" : "")) + '">' +
-        '<span class="conversation-avatar">买</span>' +
-        '<span class="conversation-copy"><strong>' + esc(conversation.buyer_label || "买家咨询") + '</strong><small>' + esc(conversation.preview || "暂无消息") + '</small></span>' +
-        '<span class="conversation-item-meta"><span class="conversation-time">' + esc(formatDate(conversation.time)) + '</span>' + (needsHuman ? '<span class="badge badge-amber">待人工</span>' : "") + (takeover ? '<span class="conversation-mode">人工</span>' : unread ? '<i class="conversation-unread-dot" aria-label="未读"></i>' : "") + '</span></button>';
+      const name = buyerName(conversation);
+      const stamp = new Date(conversationDateValue(conversation));
+      const when = stamp.toDateString() === today ? stamp.toTimeString().slice(0, 5) : formatDate(conversation.time).split(" ")[0];
+      const mark = needsHuman ? '<span class="conversation-mode">待人工</span>' : takeover ? '<span class="conversation-mode">接管</span>' : '';
+      const unreadBadge = unread ? `<span class="inbox-unread-count" aria-label="未读">${Number(conversation.unread_count) > 99 ? "99+" : Number(conversation.unread_count) || 1}</span>` : '';
+      return `<button class="conversation-item${active ? ' is-active' : ''}${unread ? ' is-unread' : ''}" type="button" data-chat-id="${esc(conversation.chat_id)}" aria-pressed="${active}" title="${esc(name)}">
+        ${buyerAvatar(conversation)}
+        <span class="conversation-copy"><strong>${esc(name)}</strong><small>${esc(conversation.preview || '暂无消息')}</small></span>
+        <span class="conversation-item-meta"><time class="conversation-time" title="${esc(formatDate(conversation.time))}">${esc(when)}</time><span>${mark}${unreadBadge}</span></span>
+      </button>`;
     }).join("");
+    if (list._content !== markup || !list.querySelector(".conversation-item")) {
+      list.innerHTML = markup;
+      list._content = markup;
+    }
   }
 
   function renderQuickReplies() {
@@ -5812,7 +5878,8 @@
     const hasContent = Boolean(input.value.trim() || state.manualReply.attachments.length);
     const takenOver = conversationTakeover(selected);
     input.disabled = !selected || locked;
-    input.placeholder = selected ? "输入回复内容（Enter 发送，Shift+Enter 换行）" : "选择一个对话后回复";
+    input.placeholder = selected ? "输入消息…" : "选择一个对话后回复";
+    $("#chatAttach").disabled = !selected || locked;
     send.hidden = !hasContent;
     send.disabled = !selected || locked || !hasContent;
     toggle.disabled = !selected || locked;
@@ -5827,17 +5894,26 @@
     renderConversations();
     renderQuickReplies();
     const selected = state.conversations.find((item) => item.chat_id === state.selectedChatId);
+    if (state.view === "chat") syncShopPanel(selected);
     const selectedProduct = selected ? state.products.find((item) => String(item.id) === String(selected.item_id || "")) : null;
-    const last = state.messages[state.messages.length - 1];
-    text("#chatBuyerName", selected?.buyer_label || "买家咨询");
-    text("#chatItemName", selected ? productTitle(selected.item_id) : "店铺对话");
-    text("#chatPinnedProductTitle", selected ? productTitle(selected.item_id) : "当前会话未关联商品");
-    text("#chatPinnedProductMeta", selected?.item_id ? "商品 ID：" + selected.item_id : "等待选择买家会话");
-    text("#chatPinnedProductPrice", selectedProduct?.price_display || selectedProduct?.price || "--");
-    text("#chatPinnedProductThumb", String(selectedProduct?.title || selected?.item_id || "商").trim().slice(0, 1) || "商");
+    const name = buyerName(selected);
+    text("#chatBuyerName", name);
+    $("#chatBuyerName").title = name;
+    $("#chatSearchToggle").disabled = !selected;
+    $("#chatPinnedProduct").hidden = !selected?.item_id;
+    text("#chatPinnedProductTitle", selectedProduct?.title || "咨询商品");
+    text("#chatPinnedProductMeta", selected?.item_id ? `ID ${selected.item_id}` : "");
+    const price = selectedProduct?.price_display || selectedProduct?.price;
+    text("#chatPinnedProductPrice", price == null || price === "" ? "" : /^\d/.test(String(price)) ? `¥${price}` : price);
+    const thumb = $("#chatPinnedProductThumb");
+    const thumbHtml = selected?.item_id ? productThumb(selectedProduct || {}) : "";
+    if (thumb._content !== thumbHtml) {
+      thumb.innerHTML = thumbHtml;
+      thumb._content = thumbHtml;
+    }
     const messageSearch = $("#chatMessageSearch");
     if (messageSearch && messageSearch.value !== state.messageSearch) messageSearch.value = state.messageSearch;
-    text("#chatMessageMatchCount", state.messageSearch ? state.messageMatchCount + " 条匹配" : "0 条匹配");
+    text("#chatMessageMatchCount", state.messageSearch ? state.messageMatchCount + " 条匹配" : "");
     const matchBadge = $("#chatMessageMatchCount");
     if (matchBadge) matchBadge.classList.toggle("has-matches", state.messageMatchCount > 0);
     const selectedTakeover = conversationTakeover(selected);
@@ -5863,11 +5939,14 @@
     const messages = state.messages.filter(
       (item) => item.role !== "assistant_no_reply" && item.role !== "assistant_cancelled"
     );
-    if (!messages.length) {
-      area.innerHTML = '<div class="chat-empty"><svg class="icon"><use href="' + ICONS + 'message-square-text"></use></svg><p>' + (hasSelection ? "这个对话还没有消息" : "还没有对话记录") + '</p></div>';
+    if (!messages.length || !selected) {
+      const message = !hasSelection ? "选择会话开始聊天" : state.messageSearch ? "没有匹配的聊天记录" : "暂无消息";
+      area.innerHTML = `<div class="chat-empty"><svg class="icon"><use href="${ICONS}message-square-text"></use></svg><p>${message}</p></div>`;
+      area._content = null;
       return;
     }
-    area.innerHTML = messages.map((item) => {
+    const avatar = buyerAvatar(selected);
+    const markup = messages.map((item, index) => {
       const buyer = item.role === "user";
       const manual = item.role === "assistant_manual" || item.role === "assistant_manual_draft";
       const role = buyer ? "买家" : item.role === "assistant_manual_draft" ? "仅草稿" : manual ? "人工回复" : "AI 客服";
@@ -5876,10 +5955,21 @@
       const contentMarkup = content ? '<div class="message-text">' + esc(content) + '</div>' : '';
       const matched = state.messageSearch && item.matched === true;
       const deliveryMarkup = manual ? manualReplyDeliveryMarkup(item) : "";
-      return '<div class="message-row ' + (buyer ? "is-buyer" : "is-seller") + '"><span class="message-role">' + role + '</span><div class="message-bubble' + (matched ? " is-matched" : "") + '">' + contentMarkup + mediaMarkup + '</div><time>' + esc(formatDate(item.time)) + '</time>' + deliveryMarkup + "</div>";
+      const time = conversationDateValue(item);
+      const previous = conversationDateValue(messages[index - 1]);
+      const gap = !previous || time - previous >= 300000 || new Date(time).toDateString() !== new Date(previous).toDateString();
+      const stamp = gap && time ? `<time class="message-stamp">${esc(formatDate(item.time))}</time>` : "";
+      const sender = buyer ? avatar : `<span class="conversation-avatar avatar-owner" aria-hidden="true">${manual ? '我' : '<svg class="icon"><use href="' + ICONS + 'bot"></use></svg>'}</span>`;
+      const draft = item.role === 'assistant_manual_draft';
+      return `${stamp}<div class="message-row ${buyer ? 'is-buyer' : 'is-seller'}" title="${esc(role + ' · ' + formatDate(item.time))}">${sender}
+        <div class="message-body"><span class="message-role${draft ? '' : ' sr-only'}">${role}</span><div class="message-bubble${matched ? ' is-matched' : ''}">${contentMarkup}${mediaMarkup}</div>${deliveryMarkup}</div>
+      </div>`;
     }).join("");
+    if (area._content !== markup) {
+      area.innerHTML = markup;
+      area._content = markup;
+    }
     if (!options.preserveScroll || nearBottom) area.scrollTop = area.scrollHeight;
-    if (last && !selected) text("#chatItemName", productTitle(last.item_id));
   }
 
   function orderRowMarkup(order) {
@@ -6110,6 +6200,25 @@
     }
   }
 
+  function orderShippingSummary(order) {
+    const sent = Boolean(order.delivered_at) || order.status === "delivered";
+    const marked = Boolean(order.platform_shipped_at);
+    const step = (label, value, timestamp, style) =>
+      '<div class="orders-step"><strong>' + label + '</strong>' +
+      '<span class="badge ' + style + '">' + esc(value) + '</span>' +
+      (timestamp ? '<time>' + esc(formatDetailDateTime(timestamp)) + '</time>' : '') + '</div>';
+    const note = sent && !marked
+      ? "资料已发送，平台发货标记尚未确认。请先核对闲鱼订单，避免重复发送资料。"
+      : "这里显示工作台的发货记录，最新交易状态请在闲鱼查看。";
+    return '<div class="orders-shipping-summary">' +
+      step("订单核验", order.platform_status_label || "未获取", order.verified_at, "badge-muted") +
+      step("资料发送", sent ? "已发送" : (order.status_label || "暂无记录"), order.delivered_at,
+        sent ? "badge-green" : orderStatusBadgeClass(order.status_group, order.status)) +
+      step("平台发货标记", marked ? "已标记" : (sent ? "未确认" : "暂无记录"), order.platform_shipped_at,
+        marked ? "badge-green" : (sent ? "badge-amber" : "badge-muted")) +
+      '<p class="orders-shipping-note' + (sent && !marked ? ' is-pending' : '') + '">' + note + '</p></div>';
+  }
+
   function orderDetailCardMarkup(order) {
     const fields = [
       { label: "平台订单号", value: order.platform_order_id || "--" },
@@ -6119,7 +6228,6 @@
       { label: "买家ID", value: order.buyer_id || "--" },
       { label: "会话ID", value: order.chat_id || "--" },
       { label: "履约方式", value: order.delivery_type_label || order.delivery_type || "--" },
-      { label: "平台状态", value: order.platform_status_label || (order.platform_status ? "状态码 " + order.platform_status : "--") },
       { label: "履约状态", value: order.status_label || order.status || "--" },
       { label: "异常原因", value: order.reason_label || (order.reason_code ? "原因码 " + order.reason_code : "--") },
       { label: "人工复核", value: order.review_resolution_label || (order.review_status ? (order.review_status === "open" ? "待复核" : order.review_status) : "--") },
@@ -6127,10 +6235,8 @@
       { label: "购买数量", value: order.quantity != null ? String(order.quantity) : "--" },
       { label: "记录创建时间", value: formatDetailDateTime(order.created_at) },
       { label: "最近更新时间", value: formatDetailDateTime(order.updated_at) },
-      { label: "消息发送时间", value: formatDetailDateTime(order.delivered_at) },
-      { label: "平台发货标记时间", value: formatDetailDateTime(order.platform_shipped_at) },
     ];
-    return '<div class="orders-detail-card">' +
+    return '<div class="orders-detail-card">' + orderShippingSummary(order) +
       fields.map((field) => '<div class="orders-detail-item"><strong>' + esc(field.label) + '</strong><span>' + esc(field.value) + '</span></div>').join("") +
       '</div>';
   }
@@ -6616,6 +6722,7 @@
     }
     if (nextChatId !== currentChatId) {
       resetManualReplyContext();
+      setChatSearch(false);
       state.selectedChatId = nextChatId;
       state.messages = [];
       state.messageMatchCount = 0;
@@ -6687,7 +6794,10 @@
   async function selectConversation(chatId) {
     const selected = String(chatId || "");
     if (!selected) return;
+    $(".chat-layout").classList.add("is-chat-open");
     if (selected === state.selectedChatId) {
+      const area = $("#chatMessages");
+      area.scrollTop = area.scrollHeight;
       if (conversationUnread(state.conversations.find((item) => item.chat_id === selected))) {
         void markConversationRead(selected, { silent: true });
       }
@@ -6705,6 +6815,7 @@
       && accountContextMatches(context)
       && selected === String(state.selectedChatId || "");
     resetManualReplyContext();
+    setChatSearch(false);
     state.selectedChatId = selected;
     state.messages = [];
     state.messageMatchCount = 0;
@@ -6783,18 +6894,16 @@
     const context = captureAccountContext(epoch);
     const attentionResult = await api("/api/bot/attention").catch(() => ({ items: [] }));
     if (!accountContextMatches(context)) return;
-    const [summary, todayData, trendData] = await Promise.all([
+    const [summary, todayData] = await Promise.all([
       api("/api/bot/summary").catch(() => null),
       api("/api/bot/analytics?period=1").catch(() => null),
-      api("/api/bot/analytics?period=" + (state.trendPeriod || 7)).catch(() => null),
+      loadTrendAnalytics(),
     ]);
     if (!accountContextMatches(context)) return;
     state.attention = Array.isArray(attentionResult?.items) ? attentionResult.items : [];
     state.summary = summary;
     state.todayAnalytics = todayData;
     state.analytics = todayData;
-    state.trendAnalytics = trendData;
-    state.analyticsPage = trendData;
     renderAttention();
     renderHomeStats();
     renderAnalyticsChart();
@@ -6831,6 +6940,7 @@
       if (state.docs.tab === "security") $("#passwordChangeForm")?.reset();
     }
     state.docs.tab = selectedTab;
+    if (state.view === "settings") syncShopPanel();
     $$('[data-settings-tab], [data-docs-tab]').forEach((button) => {
       const target = button.dataset.settingsTab || button.dataset.docsTab;
       const selected = target === selectedTab;
@@ -8593,7 +8703,7 @@
     return `
       <div class="ops-error-card">
         <div class="ops-error-head">
-          <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20260919-03#circle-alert"></use></svg>
+          <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261219-01#circle-alert"></use></svg>
           <strong>${escapeHtml(err.message || "操作执行异常")}</strong>
         </div>
         <div class="ops-error-meta">${meta}</div>
@@ -9020,17 +9130,15 @@
       container.innerHTML = `
         <div class="ops-empty-panel">
           <div class="ops-empty-icon">
-            <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20260919-03#sparkles"></use></svg>
+            <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261219-01#sparkles"></use></svg>
           </div>
-          <h3>智能运维 Agent 已就绪</h3>
-          <p>请在下方输入自然语言指令。Agent 将分析您的意图，自动安全地配置客服知识库、回复规则或发货策略。</p>
-          <div class="ops-empty-tips">
-            <strong>支持的运维领域：</strong>
-            <ul>
-              <li><strong>知识库维护：</strong>新增、更新常见问答与咨询知识</li>
-              <li><strong>规则管理：</strong>关键词匹配、欢迎语、自动回复规则</li>
-              <li><strong>发货策略：</strong>绑定已有网盘链接或卡密池库存，自动化履约</li>
-            </ul>
+          <h3>想了解店铺的哪些情况？</h3>
+          <p>选个问题，或者直接在下面输入。交易数据以上次同步为准。</p>
+          <div class="ops-examples">
+            <button type="button" data-fill="本店近 7 天成交了多少单？成交额和销量最高的商品分别是多少？"><svg class="icon"><use href="${ICONS}bar-chart-2"></use></svg>近 7 天卖得怎么样？</button>
+            <button type="button" data-fill="帮我查看本店有多少待发货订单，列出最近的几笔。"><svg class="icon"><use href="${ICONS}package-check"></use></svg>哪些订单还没发货？</button>
+            <button type="button" data-fill="帮我查一下还有多少订单待我评价，自动同步和自动评价开了吗？"><svg class="icon"><use href="${ICONS}message-square-text"></use></svg>还有哪些订单待评价？</button>
+            <button type="button" data-fill="帮我查一下本店退款中的订单，列出最近的退款情况。"><svg class="icon"><use href="${ICONS}clock"></use></svg>有哪些退款需要关注？</button>
           </div>
         </div>
       `;
@@ -9043,7 +9151,7 @@
       html += `
         <div class="ops-msg-wrap ops-msg-assistant">
           <div class="ops-bubble-assistant ops-run-progress">
-            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20260919-03#refresh-cw"></use></svg>
+            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261219-01#refresh-cw"></use></svg>
             <span>正在加载运维历史记录…</span>
           </div>
         </div>
@@ -9144,7 +9252,7 @@
       html += `
         <div class="ops-msg-wrap ops-msg-assistant">
           <div class="ops-bubble-assistant ops-run-progress">
-            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20260919-03#refresh-cw"></use></svg>
+            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261219-01#refresh-cw"></use></svg>
             <span>${escapeHtml(progressText)}</span>
           </div>
         </div>
@@ -9163,7 +9271,7 @@
       let retryBtn = "";
       if (isTerminalFailure && isRecoverable) {
         const runId = r.id || r.run_id;
-        retryBtn = `<button type="button" class="button button-secondary button-compact ops-retry-btn" data-retry-run="${escapeHtml(runId)}"><svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20260919-03#refresh-cw"></use></svg><span>重试失败任务</span></button>`;
+        retryBtn = `<button type="button" class="button button-secondary button-compact ops-retry-btn" data-retry-run="${escapeHtml(runId)}"><svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261219-01#refresh-cw"></use></svg><span>重试失败任务</span></button>`;
       }
 
       html += `
@@ -9256,7 +9364,116 @@
     }
   }
 
-  function showView(view, quiet = false) {
+  const extraPanels = {
+    trades: ["tradeRoot", "Trades", "orders"],
+    ratings: ["ratingRoot", "Trades", "ratings"],
+    refunds: ["refundRoot", "Trades", "refunds"],
+    notifications: ["notificationsRoot", "ShopNotifications"],
+    "product-actions": ["productActionsRoot", "ProductActions"],
+  };
+  let mountedPanel = null;
+  function installBusinessTabs() {
+    const families = [
+      [["orders", "发货记录"], ["trades", "平台订单"], ["ratings", "评价管理"], ["refunds", "退款管理"]],
+      [["goods", "商品"], ["templates", "发货模板"], ["cards", "卡密库存"], ["product-actions", "商品操作"]],
+    ];
+    for (const tabs of families) {
+      for (const [name] of tabs) {
+        const header = $(`[data-panel="${name}"] .page-head`);
+        if (!header) continue;
+        const bar = header.querySelector(".sub-tabs-bar") || document.createElement("div");
+        bar.className = "sub-tabs-bar business-tabs";
+        bar.setAttribute("role", "tablist");
+        bar.setAttribute("aria-label", tabs[0][0] === "orders" ? "订单管理功能" : "商品与发货功能");
+        bar.innerHTML = tabs.map(([key, title]) => `<button type="button" class="sub-tab-btn" data-view="${key}" role="tab">${title}</button>`).join("");
+        header.append(bar);
+      }
+    }
+  }
+
+  function editDeliveryRule(itemId) {
+    const dialog = $("#deliveryRuleDialog");
+    const root = $("#advancedDeliveryRoot");
+    const context = captureAccountContext();
+    if (dialog.open || !window.AdvancedDelivery || !state.deliveryStatus?.items?.get(itemId)?.advanced) return;
+    openDialog(dialog.id);
+    const env = moduleEnv(context, () => dialog.open && accountContextMatches(context));
+    env.close = () => closeDialog(dialog.id);
+    const dispose = window.AdvancedDelivery.mount(root, env, itemId);
+    dialog.addEventListener("close", dispose, { once: true });
+  }
+
+  function resetShopPanels() {
+    closeDialog("deliveryRuleDialog");
+    renderBusiness(null, 7);
+    $("#handledAlerts").open = false;
+    const old = mountedPanel;
+    mountedPanel = null;
+    old?.dispose?.();
+    old?.root.replaceChildren();
+  }
+
+  function moduleEnv(context, valid) {
+    return {
+      accountKey: context.accountKey, valid, toast: showToast,
+      api: (path, options) => valid() ? accountScopedApi(context, path, options) : Promise.reject(new ApiError("店铺已切换")),
+      products: () => valid() ? state.products : [],
+      productThumb: product => productThumb(product),
+      refresh: async () => {
+        if (!valid()) return;
+        if (state.view === "settings") {
+          state.settingsAi.draft = null;
+          state.settingsAi.verificationToken = "";
+          state.settingsAi.testedFingerprint = "";
+          await loadUnifiedAiConnection();
+        } else {
+          await Promise.all([loadProducts({ force: true }), loadProductDeliveryStatus()]);
+        }
+      },
+      draftKnowledge: async (itemId, content) => {
+        if (!valid() || !itemId || !content) return;
+        state.ai.selectedItemId = String(itemId);
+        showView("ai-config", true, true);
+        if (!await loadAiConfig() || !accountContextMatches(context) || state.view !== "ai-config") return;
+        if (state.ai.selectedItemId !== String(itemId)) throw new Error("该商品已不在当前店铺的知识库中");
+        state.ai.generatedKnowledge = { itemId: String(itemId), productGeneration: state.ai.productGeneration, content };
+        renderAiGeneratedKnowledge();
+        $("#aiGeneratedKnowledgePreview")?.scrollIntoView({ block: "center" });
+        showToast("已生成建议，请审核后采用并保存");
+      },
+    };
+  }
+
+  function syncShopPanel(conversation, selectedItemId) {
+    if (!state.me) return;
+    const context = captureAccountContext();
+    const valid = () => Boolean(state.me) && accountContextMatches(context);
+    let panel = extraPanels[state.view];
+    if (state.view === "settings") {
+      if (state.docs.tab === "ai") panel = ["modelProfilesRoot", "ModelProfiles"];
+      if (state.docs.tab === "resources") panel = ["storageRoot", "ShopStorage"];
+    }
+    if (state.view === "chat" && conversation) panel = ["buyerNotes", "BuyerNotes", conversation];
+    const profileRevision = state.view === "settings" && state.docs.tab === "ai" ? state.settingsAi.connection?.revision : null;
+    const id = panel && JSON.stringify([context.epoch, context.accountKey, panel[0], conversation?.chat_id, conversation?.item_id, profileRevision]);
+    if (mountedPanel && mountedPanel.id === id) return;
+    const old = mountedPanel;
+    mountedPanel = null;
+    old?.dispose?.();
+    old?.root.replaceChildren();
+    if (!panel) return;
+    const [target, module, payload] = panel;
+    const root = document.getElementById(target);
+    if (!root) return;
+    const entry = { root, id };
+    mountedPanel = entry;
+    const env = moduleEnv(context, () => valid() && mountedPanel === entry);
+    const mount = window[module]?.mount;
+    if (mount) entry.dispose = mount(root, env, selectedItemId || payload);
+    else root.textContent = "功能模块加载失败，请刷新页面";
+  }
+
+  function showView(view, quiet = false, skipAiLoad = false, selectedItemId = "") {
     view = normalizeView(view);
     if (!quiet && state.view === "ai-config" && view !== "ai-config" && !confirmDiscardAiChanges("子页")) return false;
     const requestedView = view;
@@ -9307,7 +9524,7 @@
     if (view === "common-service") loadAutomation().catch((error) => showToast(error.message, "error"));
     if (view === "ai-config") {
       void loadAutomation().catch(() => {});
-      loadAiConfig().catch((error) => showToast(error.message || "AI 配置读取失败", "error"));
+      if (!skipAiLoad) loadAiConfig().catch((error) => showToast(error.message || "AI 配置读取失败", "error"));
     }
     if (view === "chat") {
       loadMessages().catch((error) => showToast(error.message, "error"));
@@ -9332,12 +9549,13 @@
     }
     if (view === "cards") loadCards({ force: true }).catch((error) => showToast(error.message, "error"));
     if (view === "analytics") loadAnalytics().catch((error) => showToast(error.message, "error"));
+    syncShopPanel(view === "chat" ? state.conversations.find(item => item.chat_id === state.selectedChatId) : undefined, selectedItemId);
     setSidebarOpen(false);
     syncMerchantPolling();
     syncResourcePolling();
   }
 
-  async function refreshState() {
+  async function refreshState({ refreshOps = true } = {}) {
     const context = beginRefreshContext();
     const me = await api("/api/me");
     if (!refreshContextMatches(context)) return false;
@@ -9384,7 +9602,7 @@
     if (state.view === "settings") {
       renderSettings();
     }
-    if (state.view === "ops") {
+    if (refreshOps && state.view === "ops" && !state.ops.sending && !state.ops.loading) {
       void loadOpsContext();
     }
     syncMerchantPolling();
@@ -9859,6 +10077,9 @@
     };
     $("#batchDeliveryProducts").innerHTML = state.products.map((product) => {
       const itemId = String(product.id || "");
+      if (getProductDeliveryInfo(product).advanced) {
+        return `<div class="batch-product-row"><span>${esc(product.title || "未命名商品")}</span><small>已设置单独规则</small></div>`;
+      }
       const delivery = deliveryById.get(itemId);
       const status = delivery ? (delivery.enabled === false ? "资料已暂停" : "资料已开启") : "未设置";
       return '<label class="batch-product-row"><input type="checkbox" data-batch-item value="' + esc(itemId) + '" ' + (itemId === selectedId ? "checked" : "") + '><span>' + esc(product.title || "未命名商品") + '</span><small>' + status + "</small></label>";
@@ -9892,7 +10113,7 @@
         nextDeliveries.forEach((del) => {
           const id = String(del.item_id);
           const existing = state.deliveryStatus.items.get(id);
-          if (existing) {
+          if (existing && !existing.advanced) {
             existing.enabled = del.enabled !== false;
           }
         });
@@ -10333,10 +10554,10 @@
     $("#opsStopBtn").addEventListener("click", cancelOpsRun);
     $("#opsNewSessionBtn").addEventListener("click", createNewOpsSession);
     document.addEventListener("click", (e) => {
-      const chip = e.target.closest(".ops-chip-mini");
+      const chip = e.target.closest('[data-panel="ops"] button[data-fill]');
       if (chip && chip.dataset.fill) {
         const input = $("#opsPromptInput");
-        if (input) {
+        if (input && !input.disabled) {
           input.value = chip.dataset.fill;
           input.focus();
           resizeOpsPrompt(input);
@@ -10617,7 +10838,22 @@
       renderChat();
       scheduleInboxReload();
     };
-    $("#conversationCategory")?.addEventListener("change", (event) => selectInboxFilter(event.currentTarget.value));
+    $("#chatBack").addEventListener("click", () => $(".chat-layout").classList.remove("is-chat-open"));
+    $("#chatAttach").addEventListener("click", () => $("#manualReplyFile").click());
+    function toggleChatSearch(open) {
+      const reload = !open && Boolean(state.messageSearch);
+      setChatSearch(open);
+      if (!open) $("#chatSearchToggle").focus();
+      if (reload) scheduleMessageSearch();
+    }
+    $("#chatSearchToggle").addEventListener("click", () => toggleChatSearch($("#chatHistorySearch").hidden));
+    $("#closeChatSearch").addEventListener("click", () => toggleChatSearch(false));
+    $("#chatMessageSearch").addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        toggleChatSearch(false);
+      }
+    });
     $$('[data-inbox-filter]').forEach((button) => button.addEventListener("click", () => {
       selectInboxFilter(button.dataset.inboxFilter);
     }));
@@ -10938,6 +11174,12 @@
         void toggleProductDelivery(productDeliveryToggle);
         return;
       }
+      const advancedTrigger = event.target.closest("[data-advanced-item]");
+      if (advancedTrigger) {
+        event.preventDefault();
+        editDeliveryRule(advancedTrigger.dataset.advancedItem);
+        return;
+      }
       const deliveryEditorTrigger = event.target.closest("[data-edit-delivery]");
       if (deliveryEditorTrigger) {
         event.preventDefault();
@@ -11009,6 +11251,7 @@
   }
 
   async function init() {
+    installBusinessTabs();
     loadGoodsPreferences();
     bindEvents();
     syncSidebarAccessibility();

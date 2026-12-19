@@ -52,6 +52,11 @@ legacy_delivery_ledger.json*
 xianyusaas迭代演示UI-1.html
 智能客服交互原型UI.html
 
+# Windows build environment, output and generated icon intermediate
+/.venv-windows/
+/dist/windows/
+/deploy/windows/app.png
+
 # Generated test output
 test-results/
 .playwright-mcp/

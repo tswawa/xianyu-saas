@@ -33,6 +33,7 @@ class DeliveryReservation:
     platform_status: Optional[str] = None
     paid_amount: Optional[str] = None
     pool_id: str = "redeem"
+    route_proof: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -102,8 +103,12 @@ class DeliveryStore:
             "order_not_awaiting_shipment",
             "unsupported_quantity",
             "order_reverification_failed",
+            "sku_unmatched",
+            "delivery_route_changed",
+            "remote_delivery_unavailable",
             "pan_resource_unavailable",
             "material_payload_unavailable",
+            "material_payload_changed",
             "inventory_empty",
             "inventory_marked_used",
             "inventory_removed_from_manifest",
@@ -307,6 +312,8 @@ class DeliveryStore:
                 ("verified_at", "REAL"),
                 ("platform_status", "TEXT"),
                 ("paid_amount", "TEXT"),
+                ("route_proof", "TEXT"),
+                ("remote_started", "INTEGER NOT NULL DEFAULT 0"),
                 ("platform_shipped_at", "REAL"),
                 ("platform_ship_attempts", "INTEGER NOT NULL DEFAULT 0"),
                 ("pool_id", "TEXT NOT NULL DEFAULT 'redeem'"),
@@ -1135,6 +1142,7 @@ class DeliveryStore:
         platform_status: str,
         paid_amount: str,
         quantity: int = 1,
+        route_proof: Optional[str] = None,
     ) -> PaymentEvent:
         """Persist platform proof before inventory can be reserved."""
         platform_order_id = str(platform_order_id)
@@ -1173,8 +1181,11 @@ class DeliveryStore:
                     raise DeliveryStoreError("payment event platform status mismatch")
                 if row["paid_amount"] not in (None, paid_amount):
                     raise DeliveryStoreError("payment event paid amount mismatch")
-                if row["quantity"] not in (None, quantity, 1) and row["status"] != "awaiting_binding":
-                    raise DeliveryStoreError("payment event quantity mismatch")
+                if row["status"] != "awaiting_binding":
+                    if row["quantity"] != quantity:
+                        raise DeliveryStoreError("payment event quantity mismatch")
+                    if row["route_proof"] != route_proof:
+                        raise DeliveryStoreError("payment event route mismatch")
                 next_status = (
                     "verified" if row["status"] == "awaiting_binding" else row["status"]
                 )
@@ -1182,7 +1193,7 @@ class DeliveryStore:
                     """
                     UPDATE delivery_events
                     SET platform_order_id = ?, verified_at = COALESCE(verified_at, ?),
-                        platform_status = ?, paid_amount = ?, quantity = ?,
+                        platform_status = ?, paid_amount = ?, quantity = ?, route_proof = ?,
                         status = ?, updated_at = ?
                     WHERE order_key = ?
                     """,
@@ -1192,6 +1203,7 @@ class DeliveryStore:
                         platform_status,
                         paid_amount,
                         quantity,
+                        route_proof,
                         next_status,
                         now,
                         order_key,
@@ -1504,15 +1516,18 @@ class DeliveryStore:
         quantity: int = 1,
         delivery_payload: Optional[str] = None,
         pool_id: str = "redeem",
+        route_proof: Optional[str] = None,
     ) -> DeliveryReservation:
-        if delivery_type not in {"redeem", "pan", "material"}:
+        if delivery_type not in {"redeem", "pan", "material", "api", "image"}:
             raise ValueError("unsupported delivery type")
         if isinstance(quantity, bool) or not isinstance(quantity, int):
             raise ValueError("order quantity is invalid")
         if quantity < 1 or quantity > 50:
             raise ValueError("automatic delivery supports 1..50 units per verified payment event")
-        if delivery_type == "material" and quantity != 1:
-            raise ValueError("material delivery supports exactly one unit")
+        if delivery_type in {"material", "api", "image"} and quantity != 1:
+            raise ValueError("delivery supports exactly one unit")
+        if delivery_type in {"api", "image"} and (not route_proof or delivery_payload is not None):
+            raise ValueError("remote payload must be claimed separately")
         if delivery_type == "redeem" and (not isinstance(pool_id, str) or not self.POOL_ID_PATTERN.fullmatch(pool_id)):
             raise ValueError("invalid inventory pool")
         if delivery_type in {"pan", "material"} or delivery_payload is not None:
@@ -1546,6 +1561,8 @@ class DeliveryStore:
                 raise DeliveryStoreError("payment event has no valid platform proof")
             if row["status"] in {"cancelled", "expired", "manual_review", "delivered"}:
                 return self._reservation_from_row(conn, row)
+            if row["quantity"] != quantity or row["route_proof"] != route_proof:
+                raise DeliveryStoreError("payment event quantity or route mismatch")
             for field, value in (("buyer_id", buyer_id), ("item_id", item_id), ("delivery_type", delivery_type)):
                 if row[field] not in (None, str(value)):
                     raise DeliveryStoreError(f"payment event {field} mismatch")
@@ -1657,6 +1674,32 @@ class DeliveryStore:
             row = conn.execute(
                 "SELECT * FROM delivery_events WHERE order_key = ?", (order_key,)
             ).fetchone()
+            return self._reservation_from_row(conn, row)
+
+    def begin_remote_delivery(self, order_key: str) -> bool:
+        """A crash after this commit is ambiguous. Never call the supplier twice."""
+        with self._transaction() as conn:
+            return conn.execute(
+                """UPDATE delivery_events SET remote_started = 1, updated_at = ?
+                   WHERE order_key = ? AND status = 'sending' AND route_proof IS NOT NULL
+                   AND delivery_type IN ('api','image') AND delivery_payload IS NULL AND remote_started = 0""",
+                (self.now_fn(), order_key),
+            ).rowcount == 1
+
+    def save_remote_delivery(self, order_key: str, payload: str) -> DeliveryReservation:
+        if (not isinstance(payload, str) or not payload.strip() or "\x00" in payload
+                or len(payload) > self.MAX_DELIVERY_PAYLOAD_CHARS):
+            raise DeliveryStoreError("invalid remote delivery")
+        with self._transaction() as conn:
+            saved = conn.execute(
+                """UPDATE delivery_events SET delivery_payload = ?, updated_at = ?
+                   WHERE order_key = ? AND status = 'sending' AND remote_started = 1
+                   AND delivery_type IN ('api','image') AND delivery_payload IS NULL""",
+                (payload, self.now_fn(), order_key),
+            )
+            if saved.rowcount != 1:
+                raise DeliveryStoreError("remote reservation changed")
+            row = conn.execute("SELECT * FROM delivery_events WHERE order_key = ?", (order_key,)).fetchone()
             return self._reservation_from_row(conn, row)
 
     def get_order(self, order_key: str) -> Optional[DeliveryReservation]:
@@ -2064,4 +2107,5 @@ class DeliveryStore:
             platform_status=row["platform_status"],
             paid_amount=row["paid_amount"],
             pool_id=row["pool_id"],
+            route_proof=row["route_proof"],
         )

@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +30,19 @@ MATERIAL_ITEM = "3003"
 CHAT_ID = "4004"
 BUYER_ID = "5005"
 ORDER_ID = "6006"
+
+
+def make_non_private(path):
+    if os.name == 'nt':
+        import ntsecuritycon
+        import win32security as sec
+        acl = sec.GetFileSecurity(str(path), sec.DACL_SECURITY_INFORMATION).GetSecurityDescriptorDacl()
+        acl.AddAccessAllowedAce(sec.ACL_REVISION, ntsecuritycon.FILE_GENERIC_READ,
+                                sec.CreateWellKnownSid(sec.WinBuiltinUsersSid))
+        sec.SetNamedSecurityInfo(str(path), sec.SE_FILE_OBJECT, sec.DACL_SECURITY_INFORMATION,
+                                 None, None, acl, None)
+    else:
+        path.chmod(0o644)
 
 
 def write_json(path, value):
@@ -463,7 +477,7 @@ class FreeAutomationTests(unittest.IsolatedAsyncioTestCase):
         write_json(self.products, {"types": [material]})
         with self.assertRaises(RuntimeError):
             self.build_agent()
-        self.products.chmod(0o644)
+        make_non_private(self.products)
         with self.assertRaisesRegex(RuntimeError, "0600"):
             self.build_agent()
         write_json(self.products, {"types": [{**material, "payload": ""}]})
@@ -558,7 +572,7 @@ class FreeAutomationTests(unittest.IsolatedAsyncioTestCase):
                 ]
             },
         )
-        self.products.chmod(0o644)
+        make_non_private(self.products)
         with self.assertRaisesRegex(RuntimeError, "0600"):
             self.build_agent(mode="rules")
 
@@ -575,7 +589,7 @@ class FreeAutomationTests(unittest.IsolatedAsyncioTestCase):
                 ]
             },
         )
-        self.products.chmod(0o644)
+        make_non_private(self.products)
         agent, _bot = self.build_agent(mode="rules")
         self.assertIsNone(agent.classify_item(MATERIAL_ITEM))
 
@@ -595,7 +609,13 @@ class FreeAutomationTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         linked = self.state / "linked-products.json"
-        linked.symlink_to(target)
+        try:
+            linked.symlink_to(target)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) != 1314:
+                raise
+            # Windows without symlink privileges still supports file aliases.
+            os.link(target, linked)
         with self.assertRaises(RuntimeError):
             XianyuLive(
                 "unb=seller; token=test",
@@ -1634,7 +1654,7 @@ class FreeAutomationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(context.set_conversation_peer_name("chat-a", "peer-a", {"name": "错误"}, 300))
         self.assertTrue(context.set_conversation_peer_name("chat-b", "peer-a", "另一会话", 100))
         self.assertTrue(context.set_conversation_peer_name("chat-a", "peer-b", "另一买家", 100))
-        with sqlite3.connect(context.db_path) as con:
+        with closing(sqlite3.connect(context.db_path)) as con:
             rows = con.execute(
                 "SELECT chat_id, peer_id, nickname, observed_at FROM conversation_peer_names ORDER BY chat_id, peer_id"
             ).fetchall()
@@ -1662,7 +1682,7 @@ class FreeAutomationTests(unittest.IsolatedAsyncioTestCase):
             return payload
 
         def names():
-            with sqlite3.connect(agent.context_manager.db_path) as con:
+            with closing(sqlite3.connect(agent.context_manager.db_path)) as con:
                 return con.execute(
                     "SELECT peer_id, nickname, observed_at FROM conversation_peer_names WHERE chat_id=? ORDER BY peer_id",
                     (CHAT_ID,),

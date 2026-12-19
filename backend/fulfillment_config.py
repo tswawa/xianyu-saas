@@ -21,7 +21,7 @@ from card_pools import (CardPoolError, DEFAULT_POOL_ID, pool_id, registry_docume
 
 PRODUCTS_FILE = "products_config.json"
 RECEIPT_FIELD = "_ops_receipt"
-READ_FILES = frozenset({PRODUCTS_FILE, "shop_snapshot.json", "reply_rules.json", "pan_links.json", "redeem_codes.json", "card_pool.json", "delivery_state.db"})
+READ_FILES = frozenset({PRODUCTS_FILE, "shop_snapshot.json", "reply_rules.json", "pan_links.json", "redeem_codes.json", "card_pool.json", "delivery_state.db", "chat_history.db"})
 MAX_FILE_BYTES = 32 * 1024 * 1024  # Explicit I/O protection, never a product-count quota.
 
 
@@ -162,6 +162,15 @@ def has_enabled_delivery(document, snapshot):
         for row in (snapshot or {}).get("products", [])
         if isinstance(row, dict)
     }
+    overrides = products.get("advanced_delivery", {})
+    if not isinstance(overrides, dict):
+        raise FulfillmentConfigError("storage_unavailable", status_code=503)
+    for item_id in available.intersection(overrides):
+        profile = overrides[item_id]
+        if isinstance(profile, dict) and profile.get("enabled") is True and profile.get("rules"):
+            return True
+    # Even a paused override masks the old product-wide mapping.
+    available.difference_update(overrides)
     for entry in products["types"]:
         if entry.get("enabled", True) is not True or not available.intersection(item_ids(entry)):
             continue
@@ -388,7 +397,7 @@ class FulfillmentConfig:
     def read_products(self, user_id, account_key):
         return products_document(read_json(account_path(self.storage, user_id, account_key, PRODUCTS_FILE)))
 
-    def write_products(self, user_id, account_key, document, *, expected_revision=None, ensure_current=None, receipt=None):
+    def write_products(self, user_id, account_key, document, *, expected_revision=None, ensure_current=None, receipt=None, edit_advanced=False):
         clean = without_receipt(products_document(document))
         if receipt is not None:
             clean[RECEIPT_FIELD] = copy.deepcopy(receipt)
@@ -398,6 +407,18 @@ class FulfillmentConfig:
         current = self.read_products(user_id, account_key)
         if expected_revision is not None and digest(current) != expected_revision:
             raise FulfillmentConfigError("revision_conflict", status_code=409)
+        # Legacy full-document saves can omit the private extension. Only the
+        # dedicated, validated endpoint may replace it or introduce URLs.
+        if not edit_advanced:
+            if "advanced_delivery" in clean and digest(clean["advanced_delivery"]) != digest(current.get("advanced_delivery", {})):
+                raise FulfillmentConfigError(message="请在对应商品的发货规则中修改规格配置")
+            if "advanced_delivery" in current:
+                clean["advanced_delivery"] = current["advanced_delivery"]
+            else:
+                clean.pop("advanced_delivery", None)
+            validate_receipt(clean)
+        if "advanced_delivery" in clean and len(json_text(clean).encode("utf-8")) > 1024 * 1024:
+            raise FulfillmentConfigError(message="商品配置超过发货程序的 1 MiB 限制")
         path = account_path(self.storage, user_id, account_key, PRODUCTS_FILE)
         self.storage.ensure_account_dir(user_id, account_key)
         if ensure_current is not None and ensure_current() is False:

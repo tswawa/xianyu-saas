@@ -1,0 +1,25 @@
+.shop-notifications .sn-form { min-width: 0; margin-inline: 0; }
+.shop-notifications .sn-row,
+.shop-notifications .section-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.shop-notifications .toggle-field { font-size: 13px; color: var(--ink); min-height: 30px; cursor: pointer; }
+.shop-notifications .toggle-field input { flex: 0 0 16px; width: 16px; height: 16px; min-height: 0; padding: 0; margin: 0; }
+.shop-notifications .sn-events { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 6px 14px; max-width: 880px; }
+.shop-notifications .sn-limits { margin-top: 12px; font-size: 13px; color: var(--ink-soft); }
+.shop-notifications summary { cursor: pointer; width: fit-content; }
+.shop-notifications .sn-channels { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 16px; }
+.shop-notifications .sn-hint { margin: 6px 0; font-size: 12px; line-height: 1.6; color: var(--ink-soft); overflow-wrap: anywhere; }
+.shop-notifications .sn-channel, .shop-notifications .sn-record { padding: 10px 0; }
+.shop-notifications .sn-channel + .sn-channel, .shop-notifications .sn-record + .sn-record { border-top: 1px solid var(--line); }
+.shop-notifications .sn-channel .sn-config, .shop-notifications .sn-record time { margin-left: auto; }
+.shop-notifications .sn-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 12px; margin: 12px 0; }
+.shop-notifications .sn-fields :is(input,select), .shop-notifications .field-group { min-width: 0; }
+.shop-notifications .sn-limits .sn-fields { max-width: 490px; }
+.shop-notifications .sn-pair .field-group { margin: 12px 0 6px; }
+.shop-notifications .sn-list { max-height: 340px; overflow: auto; font-size: 13px; overflow-wrap: anywhere; }
+.shop-notifications .sn-actions { justify-content: flex-end; border-top: 1px solid var(--line); padding-top: 14px; }
+@media (max-width: 650px) {
+  .shop-notifications .sn-events { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+  .shop-notifications .sn-events .toggle-field { font-size: 12px; font-weight: 600; min-height: 36px; }
+  .shop-notifications .sn-row { gap: 8px; }
+  .shop-notifications .button { min-height: 36px; }
+}

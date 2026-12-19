@@ -30,6 +30,7 @@ from account_storage import (
 from automation import AutomationValidationError, normalise_settings, rules_document
 from fulfillment_config import FulfillmentConfig, FulfillmentConfigError, has_enabled_delivery
 from card_pools import CardPoolError, inventory_projection
+from log_files import log_tail, open_worker_output, system_rotation
 from platform_ai import issue_token, revoke_token
 from runtime_settings import validate_limits
 from shop_sync import (
@@ -974,6 +975,7 @@ def _env_for(
             # Managed workers read every reply delay from the strict account
             # settings file only; there is no environment-based typing delay.
             "LOG_LEVEL": "INFO",
+            "SAAS_MANAGED_WORKER_LOG": "0" if system_rotation() else "1",
             "PYTHONUNBUFFERED": "1",
             "TOKEN_STARTUP_JITTER_SECONDS": str(
                 _stable_account_jitter(
@@ -1147,19 +1149,24 @@ def _spawn_process(user_id: int, mode: str, key: tuple[int, str], limits):
         token = issue_token(user_id) if account_key == DEFAULT_ACCOUNT_ID else issue_token(user_id, account_key)
     else:
         token = None
-    log_path = os.path.join(tenant_dir(user_id, account_key), "bot.log")
     log_file = None
     try:
-        log_file = open(log_path, "a", encoding="utf-8")
+        env = _env_for(user_id, token, mode, account_key)
+        # Never rename inherited stdout. Managed workers own and close bot.log
+        # themselves. On systemd the existing logrotate policy owns it instead.
+        log_file = open_worker_output(
+            env["XIAN_YU_DATA_DIR"], _storage().root,
+            managed=env["SAAS_MANAGED_WORKER_LOG"] == "1",
+        )
         if os.name == "nt":
             from windows_runtime import spawn_worker
             command = [BOT_PYTHON, "--worker"] if os.environ.get("SAAS_DESKTOP_FROZEN") == "1" else [BOT_PYTHON, BOT_MAIN]
-            proc = spawn_worker(command, env=_env_for(user_id, token, mode, account_key),
+            proc = spawn_worker(command, env=env,
                 cwd=str(BOT_ROOT), log=log_file, memory_mib=limits["worker_memory_mib"])
         else:
             proc = subprocess.Popen(
                 [BOT_PYTHON, BOT_MAIN],
-                env=_env_for(user_id, token, mode, account_key),
+                env=env,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 cwd=str(BOT_ROOT),
@@ -1347,17 +1354,18 @@ def stop(user_id: int, account_key: str | None = DEFAULT_ACCOUNT_ID, *, _restart
     return terminated, reason
 
 
+def log_cleanup_guard():
+    """Serialize the final archive check/unlink with worker starts and adoption."""
+    return _lock
+
+
 def logs(
     user_id: int,
     lines: int = 200,
     account_key: str | None = DEFAULT_ACCOUNT_ID,
 ) -> str:
     path = os.path.join(tenant_dir(user_id, account_key), "bot.log")
-    try:
-        with open(path, encoding="utf-8", errors="replace") as file:
-            return "".join(file.readlines()[-lines:])
-    except OSError:
-        return ""
+    return log_tail(path, lines, tenants_root=_storage().root)
 
 
 def _status_view(sync_status: str, cookies_set: bool, snapshot: dict | None, product_count: int) -> dict:

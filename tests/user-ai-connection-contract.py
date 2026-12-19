@@ -498,6 +498,47 @@ class UserConnectionContracts(unittest.TestCase):
         self.assertEqual(saved["connection_status"], "verified")
         self.assertEqual(saved["revision"], 1)
 
+    def test_truncated_connection_probe_retries_once_with_same_routing(self):
+        def truncated_then_ok(url, key, payload, headers):
+            normal = self.requester(url, key, payload, headers)
+            if len(self.calls) == 1:
+                return {"choices": [{"finish_reason": "length", "message": {"content": None}}]}
+            return normal
+
+        self.ai.requester = truncated_then_ok
+        self.verified_config()
+        self.assertEqual([call["payload"]["max_tokens"] for call in self.calls], [32, 4096])
+        self.assertEqual(self.calls[0]["headers"], self.calls[1]["headers"])
+        self.assertEqual(self.calls[0]["payload"]["messages"], self.calls[1]["payload"]["messages"])
+
+    def test_truncated_text_never_becomes_verified_or_a_customer_reply(self):
+        self.saved()
+        self.calls.clear()
+
+        def truncated(url, key, payload, headers):
+            self.requester(url, key, payload, headers)
+            return {"choices": [{"finish_reason": "length", "message": {"content": "半句"}}]}
+
+        self.ai.requester = truncated
+        self.error("output_truncated", lambda: self.verified_config(uid=2), 502)
+        self.assertFalse(self.shared.initialized(2))
+        self.error("output_truncated", lambda: self.ai._chat(
+            (1, 11, "shop-a"), [{"role": "user", "content": "你好"}], max_tokens=700), 502)
+        self.assertEqual([call["payload"]["max_tokens"] for call in self.calls], [32, 4096, 700, 4096])
+
+    def test_truncated_connection_probe_does_not_retry_after_settings_change(self):
+        self.saved()
+        self.calls.clear()
+
+        def deleted(url, key, payload, headers):
+            self.requester(url, key, payload, headers)
+            self.shared.delete(1, expected_revision=1, confirm=True)
+            return {"choices": [{"finish_reason": "length", "message": {"content": ""}}]}
+
+        self.ai.requester = deleted
+        self.error("revision_conflict", lambda: self.verified_config(revision=1), 409)
+        self.assertEqual(len(self.calls), 1)
+
     def test_private_dns_blocked_deepseek_disabled_and_responses_budget(self):
         self.ai.resolver = lambda host, port, type=None: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
         self.error("address_unsafe", lambda: self.shared.test(1, **CONFIG, expected_revision=0), 400)

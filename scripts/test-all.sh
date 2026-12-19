@@ -47,6 +47,8 @@ npm run test:desktop-100
 npm run test:deploy
 npm run test:docker-install
 npm run test:worker
+npm run test:workbench
+npm run test:workbench:ui
 npm run test:ui
 SAAS_UI_SCOPE=home-alerts npm run test:ui
 SAAS_UI_SCOPE=popover npm run test:ui

@@ -109,6 +109,14 @@ from platform_update import (
     write_update_intent,
 )
 import records
+import trade_api
+import buyer_notes
+import advanced_delivery
+import product_actions
+import notifications
+import qq_binding
+import model_profiles
+import shop_storage
 from shop_sync import (
     CANONICAL_STATUS_CODES,
     ShopSyncError,
@@ -655,7 +663,11 @@ def _bootstrap_token_digest() -> str:
         metadata = path.lstat()
         if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
             return ""
-        if metadata.st_uid not in {0, os.geteuid()} or metadata.st_mode & 0o077:
+        if os.name == 'nt':
+            from windows_runtime import private_file
+            if not private_file(path, metadata):
+                return ''
+        elif metadata.st_uid not in {0, os.geteuid()} or metadata.st_mode & 0o077:
             return ""
         if metadata.st_size <= 0 or metadata.st_size > 512:
             return ""
@@ -664,8 +676,13 @@ def _bootstrap_token_digest() -> str:
             flags |= os.O_NOFOLLOW
         descriptor = os.open(path, flags)
         opened = os.fstat(descriptor)
-        if not stat.S_ISREG(opened.st_mode) or opened.st_mode & 0o077 or opened.st_size > 512:
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(metadata, opened) or opened.st_size > 512:
             return ""
+        if os.name == 'nt':
+            if not private_file(path, opened):
+                return ''
+        elif opened.st_uid not in {0, os.geteuid()} or opened.st_mode & 0o077:
+            return ''
         value = os.read(descriptor, 513).decode("utf-8", "strict").strip()
         if not (32 <= len(value) <= 256) or any(character.isspace() for character in value):
             return ""
@@ -3052,6 +3069,8 @@ def _material_batch_candidate(user, account, body: ProductBatchIn):
     except AutomationValidationError as error:
         raise HTTPException(400, str(error)) from error
     products = _read_products_document(user["id"], account_key)
+    if any(item['item_id'] in products.get('advanced_delivery', {}) for item in updates):
+        raise HTTPException(409, '所选商品使用高级发货，请先到高级发货中修改或解除配置')
     summary = material_batch_preview(products, updates, snapshot)
     token = _material_batch_token(account, snapshot, products, updates)
     preview = {"preview_token": token, **summary}
@@ -4296,6 +4315,7 @@ def get_product_delivery_status(user=Depends(Auth.current_user), account=Depends
                 template_id = None
             items[item_id] = {"item_id": item_id, "delivery": kind, "configured": configured,
                 "enabled": entry.get("enabled", True), "template_id": template_id if kind in {"pan", "redeem"} else None}
+    items.update(advanced_delivery.statuses(document, allowed))
     return {"available": True, "items": list(items.values())}
 
 
@@ -7137,6 +7157,11 @@ _services_started = False
 _watchdog_thread = None
 
 
+# Each module receives the same authenticated shop dependencies as the original endpoints.
+for _feature in (trade_api, buyer_notes, advanced_delivery, product_actions, notifications, qq_binding, model_profiles, shop_storage):
+    app.include_router(_feature.router(sys.modules[__name__]))
+
+
 def start_services():
     global _services_started, _watchdog_thread
     if _services_started or os.environ.get("SAAS_TESTING") == "1":
@@ -7154,6 +7179,7 @@ def start_services():
     if not maintenance_active():
         restore_desired_workers()
     lifecycle_recorder.start()
+    notifications.start(sys.modules[__name__])
     if _watchdog_thread is None:
         _watchdog_thread = start_watchdog(
             lambda uid: db.get_user_by_id(uid)["expires_at"] if db.get_user_by_id(uid) else None,
@@ -7163,6 +7189,7 @@ def start_services():
 
 def shutdown_services():
     global _services_started
+    notifications.stop()
     update_probe.stop()
     update_api.stop()
     maintenance_watcher.stop()

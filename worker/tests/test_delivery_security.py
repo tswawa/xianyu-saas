@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -356,7 +357,12 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["websocket"]["state"], "REGISTERED")
         self.assertEqual(status["code"], "network_error")
         self.assertFalse(status["needs_human"])
-        self.assertEqual((self.state_dir / "auth_status.json").stat().st_mode & 0o777, 0o600)
+        status_file = self.state_dir / "auth_status.json"
+        if os.name == "nt":
+            from windows_runtime import private_file
+            self.assertTrue(private_file(status_file))
+        else:
+            self.assertEqual(status_file.stat().st_mode & 0o777, 0o600)
 
     async def test_auth_logs_and_status_do_not_contain_credentials_or_business_text(self):
         self.api.token_error = XianyuApiError("platform_busy")
@@ -645,7 +651,7 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
 
         await self.agent._process_chat_message(message)
 
-        with sqlite3.connect(self.agent.context_manager.db_path) as conn:
+        with closing(sqlite3.connect(self.agent.context_manager.db_path)) as conn:
             row = conn.execute(
                 """SELECT item_id, content, content_type, media_json
                    FROM messages WHERE chat_id = ? AND role = 'user'
@@ -668,7 +674,7 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
 
         await self.agent._process_chat_message(message)
 
-        with sqlite3.connect(self.agent.context_manager.db_path) as conn:
+        with closing(sqlite3.connect(self.agent.context_manager.db_path)) as conn:
             row = conn.execute(
                 """SELECT item_id, content FROM messages
                    WHERE chat_id = ? AND content = ? ORDER BY id DESC LIMIT 1""",
@@ -689,7 +695,7 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
 
         await self.agent._process_chat_message(message)
 
-        with sqlite3.connect(self.agent.context_manager.db_path) as conn:
+        with closing(sqlite3.connect(self.agent.context_manager.db_path)) as conn:
             row = conn.execute(
                 """SELECT content, content_type, media_json FROM messages
                    WHERE chat_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1""",
@@ -750,7 +756,7 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
         event = self.agent._persist_sync_package(packet)[0]
         self.assertTrue(self.agent._schedule_inbound_chat(event.chat_id))
         await self.agent.inbound_chat_tasks[event.chat_id]
-        with sqlite3.connect(self.agent.delivery_db_file) as conn:
+        with closing(sqlite3.connect(self.agent.delivery_db_file)) as conn:
             row = conn.execute(
                 "SELECT status, last_error, payload FROM inbound_events WHERE event_key = ?",
                 (event.key,),
@@ -795,7 +801,7 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
         # The two inbound events remain distinct, while the second identical AI
         # text is safely suppressed by the per-chat duplicate defense.
         self.assertEqual(self.agent.send_text_reliably.await_count, 1)
-        with sqlite3.connect(self.agent.chat_db_file) as conn:
+        with closing(sqlite3.connect(self.agent.chat_db_file)) as conn:
             self.assertEqual(
                 conn.execute(
                     "SELECT COUNT(*) FROM messages WHERE chat_id = ? AND role = 'user'",
@@ -867,7 +873,7 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.agent.is_manual_mode("chat-duplicate-control"))
         await self.agent._run_inbound_chat_worker(events[0].chat_id)
         self.assertTrue(self.agent.is_manual_mode("chat-duplicate-control"))
-        with sqlite3.connect(self.agent.delivery_db_file) as conn:
+        with closing(sqlite3.connect(self.agent.delivery_db_file)) as conn:
             applied = conn.execute(
                 "SELECT COUNT(*) FROM manual_control_events WHERE chat_id = ?",
                 ("chat-duplicate-control",),
@@ -1118,12 +1124,12 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
             self.agent._canonical_order_key(ORDER_ID)
         )
         self.assertEqual(order.status, "delivered")
-        self.assertIsNotNone(
-            self.agent.delivery_store._connect().execute(
+        with closing(self.agent.delivery_store._connect()) as conn:
+            row = conn.execute(
                 "SELECT platform_shipped_at FROM delivery_events WHERE order_key = ?",
                 (self.agent._canonical_order_key(ORDER_ID),),
-            ).fetchone()["platform_shipped_at"]
-        )
+            ).fetchone()
+            self.assertIsNotNone(row["platform_shipped_at"])
 
     async def test_platform_ship_failure_keeps_delivery_and_retries(self):
         self.bind()
@@ -1143,12 +1149,12 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
         await self.agent.retry_pending_deliveries()
         self.assertEqual(self.api.consign_calls, 2)
         self.assertEqual(self.agent.delivery_store.pending_platform_shipments(), [])
-        self.assertIsNotNone(
-            self.agent.delivery_store._connect().execute(
+        with closing(self.agent.delivery_store._connect()) as conn:
+            row = conn.execute(
                 "SELECT platform_shipped_at FROM delivery_events WHERE order_key = ?",
                 (order_key,),
-            ).fetchone()["platform_shipped_at"]
-        )
+            ).fetchone()
+            self.assertIsNotNone(row["platform_shipped_at"])
 
     async def test_platform_ship_attempts_are_bounded(self):
         self.bind()
@@ -1670,7 +1676,7 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
             API_ITEM_ID,
             {"title": "stale", "desc": "old", "soldPrice": 1, "quantity": 0},
         )
-        with sqlite3.connect(self.agent.chat_db_file) as conn:
+        with closing(sqlite3.connect(self.agent.chat_db_file)) as conn:
             conn.execute(
                 "UPDATE items SET last_updated = '2000-01-01T00:00:00' WHERE item_id = ?",
                 (API_ITEM_ID,),
@@ -1741,7 +1747,7 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.agent._schedule_inbound_chat(event.chat_id))
         first_task = self.agent.inbound_chat_tasks[event.chat_id]
         await first_task
-        with sqlite3.connect(self.agent.delivery_db_file) as conn:
+        with closing(sqlite3.connect(self.agent.delivery_db_file)) as conn:
             self.assertEqual(
                 conn.execute(
                     "SELECT status FROM inbound_events WHERE event_key = ?",
@@ -1807,7 +1813,7 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(replacement._schedule_inbound_chat(event.chat_id))
         task = replacement.inbound_chat_tasks[event.chat_id]
         await task
-        with sqlite3.connect(self.agent.delivery_db_file) as conn:
+        with closing(sqlite3.connect(self.agent.delivery_db_file)) as conn:
             self.assertEqual(
                 conn.execute(
                     "SELECT status FROM inbound_events WHERE event_key = ?",
@@ -2038,7 +2044,7 @@ class StoreTestCase(unittest.TestCase):
             store = DeliveryStore(
                 str(Path(directory) / "state.db"), now_fn=lambda: now[0]
             )
-            with sqlite3.connect(store.db_path) as conn:
+            with closing(sqlite3.connect(store.db_path)) as conn:
                 conn.execute(
                     "INSERT INTO llm_usage(scope, window_start, call_count, input_chars, updated_at) "
                     "VALUES (?, ?, ?, ?, ?)",
@@ -2046,7 +2052,7 @@ class StoreTestCase(unittest.TestCase):
                 )
                 conn.commit()
             self.assertTrue(store.reserve_llm_budget("fresh", 1))
-            with sqlite3.connect(store.db_path) as conn:
+            with closing(sqlite3.connect(store.db_path)) as conn:
                 self.assertIsNone(
                     conn.execute(
                         "SELECT 1 FROM llm_usage WHERE scope = 'chat:old'"
@@ -2102,7 +2108,7 @@ class StoreTestCase(unittest.TestCase):
                         source_id=f"source-{index}",
                     )
                 )
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 rows = conn.execute(
                     "SELECT content FROM messages ORDER BY id"
                 ).fetchall()
@@ -2310,7 +2316,7 @@ class StoreTestCase(unittest.TestCase):
                 if result == "dead_letter":
                     break
                 now[0] += 300
-            with sqlite3.connect(Path(directory) / "state.db") as conn:
+            with closing(sqlite3.connect(Path(directory) / "state.db")) as conn:
                 status = conn.execute(
                     "SELECT status, attempt_count, payload FROM inbound_events WHERE event_key = 'bad-retry'"
                 ).fetchone()
@@ -2353,7 +2359,7 @@ class StoreTestCase(unittest.TestCase):
                     "chat", "buyer", API_ITEM_ID, "user", "hello", source_id="source"
                 )
             )
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 1)
 
     def test_prepare_assistant_reply_returns_existing_terminal_outcome(self):
@@ -2365,7 +2371,7 @@ class StoreTestCase(unittest.TestCase):
             )
             self.assertEqual(first["role"], "assistant_pending")
             context.complete_assistant_reply("assistant:source")
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 conn.execute(
                     "DELETE FROM messages WHERE source_id = 'assistant:source'"
                 )

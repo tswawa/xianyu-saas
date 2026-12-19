@@ -74,15 +74,18 @@ flowchart LR
 - **平台交互状态细分**：区分 `risk_control`（请求受限保持保护）、`verification_required`（平台安全验证）、`sync_cooldown`（店铺同步冷却 60 秒）与 `risk_cooldown`（本地 600 秒风控保护熔断）。
 
 ### 4. 存储与数据隔离
+- 每个卖家身份独立使用交易快照库。API 读取快照并排队请求，Worker 按页同步订单、评价、售后和流量。旧的履约账本保留付款核验事实，`review_status` 仍指人工复核。卖家评价使用 `seller_rating` 和 `rating_jobs`，不会触发发货。详细行为见[新版工作台](WORKBENCH.md)。
+- 商品上架使用原商品的网页编辑接口。`product_actions.py` 缓存下架列表并管理一次性确认，`seller_products.py` 校验店铺授权并请求平台，`relist.py` 校验编辑资料和各规格库存。预览和确认各读取一次详情，服务器对比两次表单摘要，完整表单仅在请求内存中保留。编辑只提交一次，成功回读在售状态后再标记已核验。
+- 模型方案与用量按用户保存。通知配置、历史和商品操作记录按用户及店铺隔离。买家备注保存在店铺会话库。
 - 控制面数据存储于 SQLite 数据库，采用 WAL 模式提升并发读写性能；
 - 各店铺的登录态凭证、商品快照与自定义规则保存在独立的数据目录中，受文件系统权限保护；
 - 任务队列持久化在数据库中，支持崩溃恢复、租约超时重领与重试机制；
 - 会话数据库保存消息、买家昵称、待人工标记和商品归属证明。升级不删除旧消息；缺少当前商品快照或历史归属证明的旧会话可能暂不显示，需后续核验归属。
 
 ### 5. 部署与运行环境
-- 系统的完整运行依赖 Linux 内核接口（特别是 Worker 进程管理、Linux `/proc` 资源采样、`pidfd`、`fcntl`、`setsid` 与 `RLIMIT_AS` 地址空间限制）；
+- Linux 使用 `/proc`、`pidfd`、`fcntl`、`setsid` 和 `RLIMIT_AS` 完成进程管理与资源限制。Windows 独立版使用进程句柄、Job Object 和本机文件权限。
 - 两种生产部署方式：**Docker Compose（推荐）** 与 **Ubuntu 原生安装（支持 x86_64 与 ARM64/aarch64 架构，适用于 Ubuntu 22.04、24.04 及 Debian 12）**；
-- Windows 宿主机通过 Docker Desktop 搭配 WSL2 的 Linux 文件系统运行完整后端，不支持 Windows 原生直接运行全部服务。
+- Windows 可安装[本机独立版](WINDOWS_DESKTOP.md)，也可通过 Docker Desktop 搭配 WSL2 的 Linux 文件系统部署。
 
 ### 6. 版本探测与平台更新架构
 - **低频版本探测协调**：由服务端 `update_probe.py` 协调，默认每 6 小时（`SAAS_UPDATE_CHECK_INTERVAL_SECONDS=21600`）异步查询一次发布源。采用全站共享数据库缓存与租约机制，防止多标签页与多用户重复发起外部请求；网页前端仅在可见时每 5 分钟读取本地版本缓存并驱动徽标提示，探测过程不执行静默下载或安装；

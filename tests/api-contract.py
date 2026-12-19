@@ -204,6 +204,14 @@ def configure_ai_fixture(
     )
 
 
+def assert_private_file(path):
+    if os.name == 'nt':
+        from windows_runtime import private_file
+        assert private_file(path), path.name
+    else:
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
 class FakeManagedProcess:
     next_pid = 20000
 
@@ -305,6 +313,12 @@ def assert_bot_manager_access_contract():
         popen_calls.append({"argv": argv, "env": kwargs["env"], "process": process})
         return process
 
+    if os.name == 'nt':
+        import windows_runtime
+        spawn = patch.object(windows_runtime, 'spawn_worker', fake_popen)
+    else:
+        spawn = patch.object(bot_manager.subprocess, 'Popen', fake_popen)
+
     def fake_issue(user_id):
         token = f"ai-worker-token-{user_id}"
         issued_tokens.append((user_id, token))
@@ -336,11 +350,11 @@ def assert_bot_manager_access_contract():
                 },
                 clear=False,
             ),
-            patch.object(bot_manager.subprocess, "Popen", fake_popen),
+            spawn,
             patch.object(bot_manager, "issue_token", fake_issue),
             patch.object(bot_manager, "revoke_token", fake_revoke),
-            patch.object(bot_manager.os, "getpgid", lambda pid: pid),
-            patch.object(bot_manager.os, "killpg", lambda _pid, _signal: None),
+            patch.object(bot_manager.os, "getpgid", lambda pid: pid, create=True),
+            patch.object(bot_manager.os, "killpg", lambda _pid, _signal: None, create=True),
         ):
             try:
                 bot_manager.start(invalid_user)
@@ -365,8 +379,8 @@ def assert_bot_manager_access_contract():
             assert bot_manager.start(rules_user) == (True, "started")
             rules_env = popen_calls[-1]["env"]
             assert rules_env["AUTOMATION_MODE"] == "rules"
-            assert rules_env["REPLY_RULES_FILE"].endswith(f"/{rules_user}/reply_rules.json")
-            assert rules_env["AUTOMATION_SETTINGS_FILE"].endswith(f"/{rules_user}/automation_settings.json")
+            assert Path(rules_env["REPLY_RULES_FILE"]).parts[-2:] == (str(rules_user), 'reply_rules.json')
+            assert Path(rules_env["AUTOMATION_SETTINGS_FILE"]).parts[-2:] == (str(rules_user), 'automation_settings.json')
             # Reply pacing comes only from the account settings document; the
             # legacy environment-based typing delay must not be injected.
             assert "SIMULATE_HUMAN_TYPING" not in rules_env
@@ -399,8 +413,8 @@ def assert_bot_manager_access_contract():
     finally:
         with (
             patch.object(bot_manager, "revoke_token", fake_revoke),
-            patch.object(bot_manager.os, "getpgid", lambda pid: pid),
-            patch.object(bot_manager.os, "killpg", lambda _pid, _signal: None),
+            patch.object(bot_manager.os, "getpgid", lambda pid: pid, create=True),
+            patch.object(bot_manager.os, "killpg", lambda _pid, _signal: None, create=True),
         ):
             bot_manager.shutdown_all()
         bot_manager._procs.clear()
@@ -773,7 +787,7 @@ def main():
     state_file = tenant_dir / "shop_sync_state.json"
     assert json.loads(state_file.read_text())["code"] == "verified"
     assert "contract-token" not in state_file.read_text()
-    assert state_file.stat().st_mode & 0o777 == 0o600
+    assert_private_file(state_file)
     assert client.get("/api/bot/status").json()["cookie_status"]["code"] == "verified"
     assert client.get("/api/automation").json()["rules"] == []
     assert client.put(
@@ -811,7 +825,7 @@ def main():
     assert strategy_update.status_code == 200
     assert strategy_update.json()["automation"]["strategy"] == "conservative"
     assert json.loads((tenant_dir / "automation_settings.json").read_text())["strategy"] == "conservative"
-    assert (tenant_dir / "automation_settings.json").stat().st_mode & 0o777 == 0o600
+    assert_private_file(tenant_dir / "automation_settings.json")
     assert client.put("/api/automation", json={"strategy": "unknown"}).status_code == 400
     assert client.put("/api/automation", json={"strategy": "standard"}).status_code == 200
     gemini_settings = client.put("/api/automation", json={
@@ -909,7 +923,7 @@ def main():
     assert client.put("/api/automation", json={"trigger_cooldown_seconds": 301}).status_code == 400
     assert client.put("/api/automation", json={"business_start": "25:00"}).status_code == 400
     assert json.loads((tenant_dir / "reply_rules.json").read_text())["version"] == 1
-    assert (tenant_dir / "reply_rules.json").stat().st_mode & 0o777 == 0o600
+    assert_private_file(tenant_dir / "reply_rules.json")
     saved_products = json.loads((tenant_dir / "products_config.json").read_text())
     assert saved_products["types"][0]["delivery"] == "material"
     assert saved_products["types"][0]["payload"].startswith("使用说明")
@@ -960,7 +974,10 @@ def main():
     assert timeout_runtime["desired_state"] == "stopped"
     assert timeout_runtime["state"] == "degraded"
     assert timeout_runtime["pid"] == 42001
-    assert client.post("/api/bot/stop").status_code == 200
+    # The PID above belongs to a simulated worker. Its liveness must not
+    # depend on the host's running processes or OS process API.
+    with patch.object(bot_manager, "_pid_alive", return_value=False):
+        assert client.post("/api/bot/stop").status_code == 200
     stopped_runtime = app.db.get_worker_runtime(free_user_row["id"], free_account["id"])
     assert stopped_runtime["desired_state"] == "stopped"
     assert stopped_runtime["state"] == "stopped"

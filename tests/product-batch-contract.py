@@ -125,8 +125,13 @@ def main() -> None:
         "strategy": "standard",
         "enabled": True,
     }
-    assert (default_root / "reply_rules.json").stat().st_mode & 0o777 == 0o600
-    assert (default_root / "automation_settings.json").stat().st_mode & 0o777 == 0o600
+    for name in ('reply_rules.json', 'automation_settings.json'):
+        path = default_root / name
+        if os.name == 'nt':
+            from windows_runtime import private_file
+            assert private_file(path), name
+        else:
+            assert path.stat().st_mode & 0o777 == 0o600, name
     app.write_secret(user_id, "cookies.txt", COOKIE_ONE, "default")
     shop_sync.save_snapshot(user_id, snapshot(COOKIE_ONE), "default")
     app.write_secret(user_id, "products_config.json", json.dumps(config_payload(), ensure_ascii=False), "default")
@@ -349,6 +354,17 @@ def main() -> None:
     free_response = client.post("/api/bot/products/batch/preview", json=preview_request)
     assert free_response.status_code == 200, free_response.text
     del default_root, second_root
+    # Advanced fulfillment overrides must be visible and cannot be changed by a basic batch.
+    advanced = {"enabled": True, "match": "all", "rules": [{"sku": "", "delivery": "image", "url": "https://example.org/sample.png"}]}
+    current = read_config(user_id)
+    current["advanced_delivery"] = {"100001": advanced}
+    app.write_secret(user_id, "products_config.json", json.dumps(current), "default")
+    response = client.get('/api/bot/products/delivery-status')
+    assert response.status_code == 200 and 'sample.png' not in response.text
+    entry = next(item for item in response.json()['items'] if item['item_id'] == '100001')
+    assert entry['advanced'] and entry['delivery'] == 'image'
+    assert client.post('/api/bot/products/batch/preview', json=second_request).status_code == 409
+    assert read_config(user_id) == current
     print("product-batch contract: preview, stale token, local merge, idempotency and account isolation passed")
 
 

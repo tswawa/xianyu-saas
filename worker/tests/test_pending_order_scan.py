@@ -346,6 +346,8 @@ def make_scan_agent(**overrides):
     agent.token_circuit_open = False
     agent.products = {"111": {"delivery": "redeem"}}
     agent._pending_order_scan_running = False
+    agent._pending_order_deep_page = 2
+    agent._pending_order_head_due = True
     agent.pending_order_scan_pages = 1
     agent.pending_order_scan_rows = 50
     agent._refresh_runtime_config = mock.Mock()
@@ -372,6 +374,40 @@ class ScanPendingOrdersTest(unittest.TestCase):
         asyncio.run(agent.scan_pending_orders())
         self.assertEqual(seen, ["1"])
         self.assertFalse(agent._pending_order_scan_running)
+
+    def test_scan_budget_rotates_through_backlog_and_rechecks_front(self):
+        for budget, expected in ((1, [1, 2, 1, 3, 1, 2]), (2, [1, 2, 1, 3, 1, 2])):
+            with self.subTest(budget=budget):
+                agent = make_scan_agent(pending_order_scan_pages=budget, pending_order_scan_rows=30)
+                visited = []
+
+                async def read_page(_method, page, rows, *_args, **_kwargs):
+                    visited.append(page)
+                    first = (page - 1) * rows + 1
+                    return {"items": [
+                        {"commonData": {"orderId": number, "itemId": 111},
+                         "buyerInfoVO": {"buyerId": 9}, "priceVO": {"buyNum": 1, "totalPrice": "1.00"}}
+                        for number in range(first, min(first + rows, 62))
+                    ], "next_page": page < 3}
+
+                agent._call_xianyu_api.side_effect = read_page
+                agent._reconcile_pending_order = mock.AsyncMock()
+                for _ in range(len(expected) // budget):
+                    asyncio.run(agent.scan_pending_orders())
+                self.assertEqual(visited, expected)
+                observed = {call.args[0]["order_id"] for call in agent._reconcile_pending_order.await_args_list}
+                self.assertTrue({"31", "61"} <= observed)
+
+    def test_failed_deep_page_is_retried_after_front_page(self):
+        agent = make_scan_agent()
+        more = {"items": [], "next_page": True}
+        agent._call_xianyu_api.side_effect = [more, RuntimeError("offline"), more, {"items": [], "next_page": False}, more]
+        asyncio.run(agent.scan_pending_orders())
+        with self.assertRaises(RuntimeError):
+            asyncio.run(agent.scan_pending_orders())
+        for _ in range(3):
+            asyncio.run(agent.scan_pending_orders())
+        self.assertEqual([c.args[1] for c in agent._call_xianyu_api.await_args_list], [1, 2, 1, 2, 1])
 
     def test_single_flight_guard_skips_overlap(self):
         agent = make_scan_agent(_pending_order_scan_running=True)

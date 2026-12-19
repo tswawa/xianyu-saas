@@ -21,6 +21,7 @@ _TEXT_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _URL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_MODEL_LENGTH = 200
 _MAX_CONTENT_LENGTH = 16_000
+_TRUNCATED_MESSAGE = "模型输出已达上限，未生成完整答复，请检查模型的思考设置或输出额度"
 
 
 class ProviderAdapterError(RuntimeError):
@@ -328,7 +329,26 @@ def _text_from_content(value: Any) -> str:
     raise ProviderAdapterError("response_invalid", "模型响应格式无效")
 
 
+def _chat_text(response: dict[str, Any]) -> str:
+    choices = response.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ProviderAdapterError("response_invalid", "模型响应格式无效")
+    choice = choices[0]
+    message = choice.get("message")
+    if not isinstance(message, dict) or message.get("refusal") or choice.get("finish_reason") == "content_filter":
+        raise ProviderAdapterError("response_invalid", "模型没有返回可用答复")
+    # A truncated fragment may still be nonempty. Never normalize it into a completed reply.
+    if choice.get("finish_reason") == "length":
+        raise ProviderAdapterError("output_truncated", _TRUNCATED_MESSAGE)
+    return _text_from_content(message.get("content"))
+
+
 def _responses_text(response: dict[str, Any]) -> str:
+    if response.get("status") == "incomplete":
+        details = response.get("incomplete_details")
+        if isinstance(details, dict) and details.get("reason") == "max_output_tokens":
+            raise ProviderAdapterError("output_truncated", _TRUNCATED_MESSAGE)
+        raise ProviderAdapterError("response_invalid", "模型未完成答复")
     output_text = response.get("output_text")
     if isinstance(output_text, str) and output_text.strip():
         return output_text.strip()
@@ -354,12 +374,7 @@ def _responses_text(response: dict[str, Any]) -> str:
     # Some OpenAI-compatible gateways accept /responses requests but return a
     # Chat Completions-shaped success body. Keep the request protocol strict,
     # while accepting this common response compatibility shape.
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-        message = choices[0].get("message")
-        if isinstance(message, dict):
-            return _text_from_content(message.get("content"))
-    raise ProviderAdapterError("response_invalid", "模型响应格式无效")
+    return _chat_text(response)
 
 
 def _normalized(text: str) -> dict[str, Any]:
@@ -370,18 +385,58 @@ def _normalized(text: str) -> dict[str, Any]:
     }
 
 
+def provider_token_usage(provider: Any, response: Any) -> dict[str, int | None]:
+    """Extract only native integer counters. Unknown counts stay unknown."""
+    spec = provider_spec(provider)
+    body = response if isinstance(response, dict) else {}
+    usage = body.get("usage")
+    if spec.endpoint == "generate_content":
+        usage = body.get("usageMetadata")
+    elif spec.endpoint == "ollama_chat":
+        usage = body
+
+    def count(*names):
+        if isinstance(usage, dict):
+            for name in names:
+                if name in usage:
+                    value = usage[name]
+                    return value if type(value) is int and 0 <= value < 2**31 else None
+        return None
+
+    if spec.endpoint == "generate_content":
+        inputs, outputs, total = (count("promptTokenCount"), count("candidatesTokenCount"),
+                                  count("totalTokenCount"))
+        # Gemini can bill thinking separately from candidates; prefer its own total.
+        if total is None and isinstance(usage, dict) and "thoughtsTokenCount" in usage:
+            thoughts = count("thoughtsTokenCount")
+            if None not in (inputs, outputs, thoughts):
+                total = inputs + outputs + thoughts
+    elif spec.endpoint == "ollama_chat":
+        inputs, outputs, total = count("prompt_eval_count"), count("eval_count"), None
+    else:
+        inputs = count("input_tokens", "prompt_tokens")
+        outputs = count("output_tokens", "completion_tokens")
+        total = count("total_tokens")
+        if spec.endpoint == "messages" and inputs is not None:
+            # Anthropic reports cache reads/writes outside input_tokens.
+            for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+                if key in usage:
+                    cached = count(key)
+                    if cached is None:
+                        inputs = None
+                        break
+                    inputs += cached
+    if total is None and inputs is not None and outputs is not None:
+        total = inputs + outputs
+    return {"input_tokens": inputs, "output_tokens": outputs, "total_tokens": total}
+
+
 def parse_response(provider: Any, response: Any) -> dict[str, Any]:
     spec = provider_spec(provider)
     if not isinstance(response, dict):
         raise ProviderAdapterError("response_invalid", "模型响应格式无效")
     if spec.endpoint == "chat_completions":
-        choices = response.get("choices")
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise ProviderAdapterError("response_invalid", "模型响应格式无效")
-        message = choices[0].get("message")
-        if not isinstance(message, dict):
-            raise ProviderAdapterError("response_invalid", "模型响应格式无效")
-        return _normalized(_text_from_content(message.get("content")))
+        return _normalized(_chat_text(response))
     if spec.endpoint == "responses":
         return _normalized(_responses_text(response))
     if spec.endpoint == "messages":
@@ -1109,5 +1164,6 @@ __all__ = [
     "normalize_provider",
     "parse_response",
     "provider_catalog",
+    "provider_token_usage",
     "provider_spec",
 ]

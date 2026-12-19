@@ -6,7 +6,7 @@ on:
       release_tag:
         description: Existing release receiving Windows files
         required: true
-        default: v0.5.0
+        default: v0.5.2
         type: string
 
 permissions:

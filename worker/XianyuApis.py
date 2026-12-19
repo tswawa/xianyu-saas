@@ -357,7 +357,7 @@ class XianyuApis:
             raise XianyuApiError("response_invalid")
         return response, payload
 
-    def _post_signed(self, endpoint, params, data, headers=None):
+    def _post_signed(self, endpoint, params, data, headers=None, *, allow_redirects=True):
         """Sign with the current ``_m_h5_tk`` and post once.
 
         Also reports whether the response replaced the token.
@@ -365,12 +365,10 @@ class XianyuApis:
         with self._session_lock:
             previous = self._cookie_value("_m_h5_tk")
             params["sign"] = generate_sign(params["t"], previous.split("_")[0], data["data"])
-            if headers:
-                response, result = self._post_json(
-                    endpoint, params=params, data=data, headers=dict(headers)
-                )
-            else:
-                response, result = self._post_json(endpoint, params=params, data=data)
+            options = {"headers": dict(headers)} if headers else {}
+            if not allow_redirects:
+                options["allow_redirects"] = False
+            response, result = self._post_json(endpoint, params=params, data=data, **options)
             return response, result, self._cookie_value("_m_h5_tk") != previous
 
     def _post_signed_rotating(self, endpoint, params, data, headers=None):
@@ -390,8 +388,11 @@ class XianyuApis:
         attempts,
         value_type=None,
         headers=None,
+        single_send=False,
     ):
-        """Issue one signed request with a finite retry budget on the shared session."""
+        """Single-send writes also disable redirects, rotation and recovery replays."""
+        if single_send:
+            attempts = 1
         data_val = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
         data = {"data": data_val}
         last_error_code = "token_unavailable"
@@ -412,8 +413,17 @@ class XianyuApis:
             }
             if value_type:
                 params["valueType"] = value_type
+            if api_name == self.SELLER_SUMMARY_API:
+                params.update(showErrorToast="false", spm_cnt="a21ybx.datacompass.0.0")
             try:
-                response, result = self._post_signed_rotating(endpoint, params, data, headers)
+                if single_send:
+                    response, result, _ = self._post_signed(
+                        endpoint, params, data, headers, allow_redirects=False
+                    )
+                else:
+                    response, result = self._post_signed_rotating(endpoint, params, data, headers)
+            except XianyuAuthenticationError:
+                raise
             except Exception as exc:
                 last_error_code = exc.code if isinstance(exc, XianyuApiError) else "network_error"
                 logger.warning("订单核验接口请求异常 code={}", last_error_code)
@@ -426,7 +436,7 @@ class XianyuApis:
                 return result
 
             last_error_code = self._response_error_code(result, getattr(response, "status_code", None))
-            if last_error_code == "session_expired" and self._renew_login(recovery=True):
+            if not single_send and last_error_code == "session_expired" and self._renew_login(recovery=True):
                 response, result = self._post_signed_rotating(endpoint, params, data, headers)
                 if self._is_success_response(result):
                     return result
@@ -496,6 +506,47 @@ class XianyuApis:
     )
     MAX_SOLD_ORDER_ROWS_PER_PAGE = 50
     MAX_SOLD_ORDER_PAGES = 20
+    MAX_SOLD_ORDER_PAGE_NUMBER = 10_000
+
+    SELLER_SUMMARY_API = "mtop.alibaba.idle.seller.pc.datacompass.singleuser.seller.summary"
+
+    @classmethod
+    def _validate_seller_page(cls, page_number, rows_per_page):
+        if type(page_number) is not int or not 1 <= page_number <= cls.MAX_SOLD_ORDER_PAGE_NUMBER:
+            raise ValueError("page_number is invalid")
+        if type(rows_per_page) is not int or not 1 <= rows_per_page <= cls.MAX_SOLD_ORDER_ROWS_PER_PAGE:
+            raise ValueError("rows_per_page is invalid")
+
+    def _seller_request(self, name, payload, *, single_send=False):
+        return self._signed_mtop_request(
+            name,
+            f"https://h5api.m.goofish.com/h5/{name}/1.0/",
+            payload,
+            attempts=1 if single_send else self.trade_max_attempts,
+            value_type=None if name == self.SELLER_SUMMARY_API else "string",
+            headers=self.SELLER_ORIGIN_HEADERS,
+            single_send=single_send,
+        )
+
+    @staticmethod
+    def _seller_page(result, key):
+        data = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(data, dict) or data.get("success", True) not in (True, "true"):
+            raise XianyuApiError("response_invalid")
+        page = data.get(key)
+        if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+            raise XianyuApiError("response_invalid")
+        more = page.get("nextPage")
+        if more in ("true", "false"):
+            more = more == "true"
+        if type(more) is not bool:
+            raise XianyuApiError("response_invalid")
+        total = page.get("totalCount")
+        if isinstance(total, str) and re.fullmatch(r"[0-9]{1,18}", total):
+            total = int(total)
+        if type(total) is not int or total < 0:
+            total = None
+        return {"items": page["items"], "next_page": more, "total_count": total}
 
     def get_sold_orders(self, page_number=1, rows_per_page=20, query_code="NOT_SHIP", order_ids=""):
         """List seller-side orders on seller.goofish.com.
@@ -506,10 +557,7 @@ class XianyuApis:
         ``{"items", "next_page", "total_count"}``; ``total_count`` becomes 0 on an
         out-of-range page, so callers must paginate on ``next_page``.
         """
-        if type(page_number) is not int or not 1 <= page_number <= 10_000:
-            raise ValueError("page_number is invalid")
-        if type(rows_per_page) is not int or not 1 <= rows_per_page <= self.MAX_SOLD_ORDER_ROWS_PER_PAGE:
-            raise ValueError("rows_per_page is invalid")
+        self._validate_seller_page(page_number, rows_per_page)
         if query_code not in self.SOLD_ORDER_QUERY_CODES:
             raise ValueError("query_code is invalid")
         if order_ids is None:
@@ -525,30 +573,56 @@ class XianyuApis:
             "queryCode": query_code,
             "orderSearchParam": "{}",
         }
-        result = self._signed_mtop_request(
-            "mtop.taobao.idle.trade.merchant.sold.get",
-            "https://h5api.m.goofish.com/h5/mtop.taobao.idle.trade.merchant.sold.get/1.0/",
-            payload,
-            attempts=self.trade_max_attempts,
-            value_type="string",
-            headers=self.SELLER_ORIGIN_HEADERS,
-        )
-        logger.info("店铺订单接口返回成功")
-        module = {}
-        if isinstance(result, dict):
-            data = result.get("data")
-            if isinstance(data, dict):
-                candidate = data.get("module")
-                if isinstance(candidate, dict):
-                    module = candidate
-        items = module.get("items")
-        if not isinstance(items, list):
-            items = []
-        return {
-            "items": items,
-            "next_page": bool(module.get("nextPage")),
-            "total_count": module.get("totalCount") or 0,
-        }
+        result = self._seller_request("mtop.taobao.idle.trade.merchant.sold.get", payload)
+        if result == {}:  # Preserve the legacy empty response for the shipment scanner.
+            return {"items": [], "next_page": False, "total_count": 0}
+        return self._seller_page(result, "module")
+
+    def get_seller_ratings(self, page_number, rows_per_page):
+        self._validate_seller_page(page_number, rows_per_page)
+        result = self._seller_request("mtop.taobao.idle.merchant.rate.list", {
+            "pageNumber": page_number,
+            "rowsPerPage": rows_per_page,
+            "queryType": "ORDER",
+            "rateSearchParam": {"queryCode": "ALL"},
+        })
+        return self._seller_page(result, "module")
+
+    def get_seller_refunds(self, page_number, rows_per_page):
+        self._validate_seller_page(page_number, rows_per_page)
+        result = self._seller_request("mtop.taobao.idle.merchant.refund.list", {
+            "pageNumber": page_number,
+            "rowsPerPage": rows_per_page,
+            "queryType": "refund",
+            "refundSearchParam": {"queryCode": "ALL"},
+        })
+        return self._seller_page(result, "data")
+
+    def create_seller_rating(self, order_id, rate, text, anonymous):
+        order_id = self._validate_order_id(order_id)
+        if order_id.startswith("0") or type(rate) is not int or rate not in (1, -1, 0):
+            raise ValueError("invalid rating target or level")
+        if not isinstance(text, str) or not text.strip() or len(text) > 500:
+            raise ValueError("invalid rating text")
+        if type(anonymous) is not bool:
+            raise ValueError("anonymous must be a boolean")
+        return self._seller_request("mtop.taobao.idle.merchant.rate.create", {
+            "tradeIdList": [order_id],
+            "imageUrls": [],
+            "rate": rate,
+            "feedback": text,
+            "anonymous": anonymous,
+        }, single_send=True)
+
+    def get_seller_metrics(self, days):
+        if type(days) is not int or days not in (1, 7, 30):
+            raise NotImplementedError("Unsupported seller summary range")
+        return self._seller_request(self.SELLER_SUMMARY_API, {
+            "dateRange": "",
+            "dateType": f"recent{days}d",
+            "ms": "",
+            "selectedSellerId": "undefined",
+        })
 
     def upload_media(self, media_path):
         """Upload one seller image and return the bounded platform response."""

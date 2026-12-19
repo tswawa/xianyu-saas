@@ -54,6 +54,14 @@ def assert_error(code: str, callback) -> None:
         assert error.code == code, (error.code, str(error))
 
 
+def assert_private(path: Path) -> None:
+    if os.name == 'nt':
+        from windows_runtime import private_file
+        assert private_file(path)
+    else:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 def assert_development_master_key() -> None:
     with tempfile.TemporaryDirectory(prefix="xianyu-ai-dev-key-") as root:
         base = Path(root)
@@ -61,9 +69,13 @@ def assert_development_master_key() -> None:
         tenants = base / ".local" / "tenants"
         generated = ensure_development_master_key(key_path, tenants)
         assert len(base64.b64decode(generated, validate=True)) == 32
-        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+        assert_private(key_path)
         assert ensure_development_master_key(key_path, tenants) == generated
-        os.chmod(key_path, 0o644)
+        if os.name == 'nt':
+            # A second link revokes the single-private-file guarantee without exposing the key.
+            os.link(key_path, base / 'other-key-link')
+        else:
+            os.chmod(key_path, 0o644)
         assert_error("credential_store_unavailable", lambda: ensure_development_master_key(key_path, tenants))
 
     with tempfile.TemporaryDirectory(prefix="xianyu-ai-existing-secret-") as root:
@@ -284,7 +296,13 @@ def assert_sandbox_preview() -> None:
         # Read-only path resolution must still reject a directory symlink into another shop.
         knowledge_dir = service.storage.account_dir(scope[0], scope[2]) / "ai_knowledge"
         other_knowledge = service.storage.account_dir(other_scope[0], other_scope[2]) / "ai_knowledge"
-        other_knowledge.symlink_to(knowledge_dir, target_is_directory=True)
+        try:
+            other_knowledge.symlink_to(knowledge_dir, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) != 1314:
+                raise
+            import _winapi
+            _winapi.CreateJunction(str(knowledge_dir), str(other_knowledge))
         readonly(lambda: assert_error(
             "credential_unavailable", lambda: service.preview(*other_scope, buyer_message="你是谁", item_id="2002"),
         ))
@@ -560,7 +578,8 @@ def main() -> None:
             public = service.get_connection(*scope)
             assert public["api_key_configured"] is True and "api_key" not in public
             secret = Path(service.runtime_paths(*scope)["settings_file"]).parent / "ai_connection_secret.json"
-            assert secret.exists() and stat.S_IMODE(secret.stat().st_mode) == 0o600
+            assert secret.exists()
+            assert_private(secret)
             assert "fixture-" not in secret.read_text(encoding="utf-8")
 
         empty_v1_path = Path(service.runtime_paths(7, 12, "shop-b")["knowledge_dir"]) / "1001.json"

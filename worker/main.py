@@ -1,4 +1,7 @@
 import base64
+from dataclasses import replace
+import advanced_https
+import advanced_rules
 import json
 import asyncio
 import difflib
@@ -15,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from loguru import logger
 from dotenv import load_dotenv
+import trade_sync
 from XianyuApis import XianyuApis, XianyuApiError, XianyuAuthenticationError
 from auth_state import AuthStateStore
 from platform_profile import DINGTALK_REGISTRATION_UA, websocket_headers
@@ -738,6 +742,8 @@ class XianyuLive:
         )
         self.pending_order_scan_task = None
         self._pending_order_scan_running = False
+        self._pending_order_deep_page = 2
+        self._pending_order_head_due = True
         self.manual_review_alert_interval = read_number_env(
             "MANUAL_REVIEW_ALERT_INTERVAL", 300, 60, 86_400
         )
@@ -1269,7 +1275,7 @@ class XianyuLive:
         self._pan_resources_signature = pan_signature
 
     def _refresh_redeem_inventory(self, force=False):
-        needed = any(config.get("delivery") == "redeem" for config in self.products.values())
+        needed = advanced_rules.uses(self.products, "redeem")
         path = self._state_input_path("redeem_codes.json")
         file_signature = _reply_rules_file_signature(path) if needed else None
         pool_path = self._state_input_path("card_pool.json")
@@ -1368,7 +1374,13 @@ class XianyuLive:
         configs = payload.get("types")
         if not isinstance(configs, list):
             raise RuntimeError("products_config.json 缺少 types 列表")
-        by_item = {}
+        by_item, templates = {}, {}
+        private_config = config_mode == 0o600
+        if os.name == "nt":
+            from windows_runtime import private_file
+            private_config = private_file(self.products_config_file)
+        if payload.get("advanced_delivery") and not private_config:
+            raise RuntimeError("高级发货配置权限必须是 0600")
         for config in configs:
             if not isinstance(config, dict) or config.get("delivery") not in {
                 "redeem",
@@ -1398,10 +1410,6 @@ class XianyuLive:
                     # product, but only a tenant-owned private copy can
                     # authorize delivery by attaching its payload.
                     continue
-                private_config = config_mode == 0o600
-                if os.name == "nt":
-                    from windows_runtime import private_file
-                    private_config = private_file(self.products_config_file)
                 if not private_config:
                     raise RuntimeError("包含资料正文的商品配置权限必须是 0600")
                 if (
@@ -1421,8 +1429,11 @@ class XianyuLive:
                     raise RuntimeError("资料商品必须配置有效 id")
                 config["id"] = str(material_id).strip()
                 config["payload"] = material_payload.strip()
+            template_id = str(config.get("id") or "")
+            if template_id:
+                templates[template_id] = config if template_id not in templates else None
             item_ids = config.get("item_ids")
-            if not isinstance(item_ids, list) or (not item_ids and config["delivery"] == "material"):
+            if not isinstance(item_ids, list) or (not item_ids and config["delivery"] == "material" and "advanced_delivery" not in payload):
                 raise RuntimeError("自动发货商品必须配置明确 item_ids")
             # The template API permits explicitly unbound redeem/pan drafts.
             # An empty list authorizes no item and must not load any inventory;
@@ -1442,11 +1453,11 @@ class XianyuLive:
                     or not all(isinstance(tag, str) and tag.strip() for tag in tags)
                 ):
                     raise RuntimeError("网盘商品必须配置有效 resource_match")
-        return by_item
+        return advanced_rules.compile_profiles(payload.get("advanced_delivery", {}), templates, by_item)
 
     def _load_pan_resources(self, products=None):
         configured_products = self.products if products is None else products
-        if not any(config.get("delivery") == "pan" for config in configured_products.values()):
+        if not advanced_rules.uses(configured_products, "pan"):
             return []
         path = self._state_input_path("pan_links.json")
         if _reply_rules_file_signature(path) is None:
@@ -1674,6 +1685,10 @@ class XianyuLive:
             "quantity": quantity,
             "paid_amount": normalized_amount,
             "ut_status": str(ut_status).strip()[:64],
+            "in_refund": any(cls._platform_boolean(row.get("inRefund")) is not False
+                             for row in (data, ut_args, order_info, item_info)
+                             if row and "inRefund" in row),
+            **advanced_rules.sku_facts(data, ut_args, order_info, item_info),
         }
 
     @staticmethod
@@ -1838,10 +1853,13 @@ class XianyuLive:
                 platform_status=str(detail["status"]),
                 paid_amount=detail["paid_amount"],
                 quantity=detail["quantity"],
+                route_proof=advanced_rules.proof(item_config, detail),
             )
         else:
             if (
-                existing.platform_order_id != head["order_id"]
+                existing.chat_id != event["session_id"]
+                or existing.route_proof != advanced_rules.proof(item_config, detail)
+                or existing.platform_order_id != head["order_id"]
                 or existing.platform_status != str(detail["status"])
                 or existing.paid_amount != detail["paid_amount"]
                 or existing.quantity != detail["quantity"]
@@ -1897,7 +1915,7 @@ class XianyuLive:
             item_config = self.classify_item(order.item_id)
             if (
                 item_config is None
-                or item_config.get("delivery") != order.delivery_type
+                or (not isinstance(item_config, advanced_rules.Profile) and item_config.get("delivery") != order.delivery_type)
             ):
                 self.delivery_store.mark_order_manual_review(
                     order.key, "unsupported_item"
@@ -1957,6 +1975,7 @@ class XianyuLive:
             "quantity": buy_num,
             "paid_amount": str(price.get("totalPrice") or ""),
             "in_refund": bool(common.get("inRefund")),
+            **advanced_rules.sku_facts(common, item.get("itemInfoVO"), item.get("itemInfo"), price),
         }
 
     async def _reconcile_pending_order(self, order):
@@ -2024,6 +2043,7 @@ class XianyuLive:
                 chat_id, order["buyer_id"], order["item_id"], observed_at=time.time()
             ):
                 logger.warning("待发货订单会话绑定冲突 chat={}", stable_ref(chat_id))
+                return
         try:
             self.delivery_store.record_verified_payment_event(
                 order_key,
@@ -2034,9 +2054,15 @@ class XianyuLive:
                 platform_status="2",
                 paid_amount=detail["paid_amount"] or order["paid_amount"],
                 quantity=detail["quantity"],
+                route_proof=advanced_rules.proof(item_config, detail),
             )
         except DeliveryStoreError as exc:
             logger.warning("待发货订单付款记录写入跳过 order_id={} error={}", order["order_id"], exc)
+            return
+        if isinstance(item_config, advanced_rules.Profile) and (
+            advanced_rules.disagrees(order, detail) or order["quantity"] != detail["quantity"]
+        ):
+            self.delivery_store.mark_order_manual_review(order_key, "order_reverification_failed")
             return
         await self._fulfill_order(
             order_key,
@@ -2062,14 +2088,18 @@ class XianyuLive:
             pages = int(self.pending_order_scan_pages)
             rows = int(self.pending_order_scan_rows)
             seen_order_ids = set()
-            complete = False
-            for page in range(1, pages + 1):
+            # With one request per round, alternate fresh orders with backlog
+            # pages (1, 2, 1, 3, ...). Larger budgets always include page 1.
+            start_at_head = pages > 1 or self._pending_order_head_due
+            self._pending_order_head_due = True
+            for index in range(pages):
+                page = 1 if index == 0 and start_at_head else self._pending_order_deep_page
                 batch = await self._call_xianyu_api(
                     self.xianyu.get_sold_orders, page, rows, "NOT_SHIP", fatal_auth=False
                 )
-                if not isinstance(batch, dict):
-                    break
-                for raw in batch.get("items") or []:
+                if not isinstance(batch, dict) or not isinstance(batch.get("items"), list):
+                    raise RuntimeError("invalid pending order page")
+                for raw in batch["items"]:
                     try:
                         order = self._parse_sold_order(raw)
                     except RuntimeError:
@@ -2078,14 +2108,14 @@ class XianyuLive:
                         continue
                     seen_order_ids.add(order["order_id"])
                     await self._reconcile_pending_order(order)
-                if not batch.get("next_page"):
-                    complete = True
-                    break
-            if not complete:
-                logger.warning(
-                    "待发货订单扫描达到分页上限 pages={}，本轮可能未覆盖全部订单",
-                    pages,
-                )
+                # Advance only after reconciliation, so interrupted pages can be retried.
+                if not batch.get("next_page") or page >= XianyuApis.MAX_SOLD_ORDER_PAGE_NUMBER:
+                    self._pending_order_deep_page = 2
+                    return
+                if page > 1:
+                    self._pending_order_deep_page = page + 1
+            self._pending_order_head_due = page != 1
+            logger.info("待发货补扫本轮查至第 {} 页，积压订单将从第 {} 页续查", page, self._pending_order_deep_page)
         finally:
             self._pending_order_scan_running = False
 
@@ -2159,6 +2189,40 @@ class XianyuLive:
             raise OrderVerificationRejected("unsupported_quantity")
         if detail["paid_amount"] != reservation.paid_amount:
             raise OrderVerificationRejected("order_reverification_failed")
+        return detail
+
+    def _verified_route(self, reservation, detail):
+        self._refresh_products()
+        self._refresh_redeem_inventory()
+        profile = self.classify_item(reservation.item_id)
+        if not isinstance(profile, advanced_rules.Profile) or advanced_rules.proof(profile, detail) != reservation.route_proof:
+            raise OrderVerificationRejected("delivery_route_changed")
+        binding = self.delivery_store.get_chat_binding(reservation.chat_id)
+        if not binding or (binding["item_id"], binding["buyer_id"]) != (reservation.item_id, reservation.buyer_id):
+            raise OrderVerificationRejected("chat_binding_unavailable")
+        selected = advanced_rules.select(profile, detail)
+        if selected is None:
+            raise OrderVerificationRejected("sku_unmatched")
+        if detail["quantity"] != 1 and selected["delivery"] != "redeem":
+            raise OrderVerificationRejected("unsupported_quantity")
+        return selected
+
+    async def _remote_payload(self, reservation, config, detail):
+        try:
+            if not reservation.payload:
+                if not self.delivery_store.begin_remote_delivery(reservation.key):
+                    raise OrderVerificationRejected("remote_delivery_unavailable")
+                result = await advanced_https.fetch(config, reservation, detail, lambda path: self.xianyu.upload_media(path))
+                if reservation.delivery_type == "image":
+                    content = self._uploaded_image_content(result)
+                    advanced_https.endpoint(content["image"]["pics"][0]["url"])
+                    result = json.dumps(content)
+                reservation = self.delivery_store.save_remote_delivery(reservation.key, result)
+            image = json.loads(reservation.payload) if reservation.delivery_type == "image" else None
+            return reservation, image
+        except Exception:
+            # Never leak the shop URL, remote error body or issued code into logs.
+            raise OrderVerificationRejected("remote_delivery_unavailable") from None
 
     @staticmethod
     def _delivery_text(reservation):
@@ -2176,7 +2240,7 @@ class XianyuLive:
             )
             return f"{intro}\n{codes}"
         if (
-            reservation.delivery_type == "material"
+            reservation.delivery_type in {"material", "api"}
             and reservation.quantity == 1
             and reservation.payload
         ):
@@ -2212,6 +2276,22 @@ class XianyuLive:
             if self.classify_item(current.item_id or binding["item_id"]) != item_config:
                 self.delivery_store.mark_order_manual_review(order_key, "unsupported_item")
                 return "manual_review"
+            if current.status == "sending":
+                return "busy"
+            is_advanced = isinstance(item_config, advanced_rules.Profile)
+            if is_advanced != bool(current.route_proof):
+                self.delivery_store.mark_order_manual_review(order_key, "delivery_route_changed")
+                return "manual_review"
+            if is_advanced:
+                # Verify before reserving stock or invoking an external issuer.
+                candidate = replace(current, item_id=current.item_id or binding["item_id"],
+                                    buyer_id=current.buyer_id or binding["buyer_id"])
+                try:
+                    detail = await self._reverify_order(candidate)
+                    item_config = self._verified_route(candidate, detail)
+                except OrderVerificationRejected as exc:
+                    self.delivery_store.mark_order_manual_review(order_key, exc.reason)
+                    return "manual_review"
             delivery_type = item_config.get("delivery")
             if delivery_type == "redeem" and (not self.redeem_inventory_available or item_config.get("pool_id", "redeem") not in getattr(self, "redeem_enabled_pools", {"redeem"})):
                 self.delivery_store.mark_order_manual_review(order_key, "inventory_state_changed")
@@ -2257,6 +2337,7 @@ class XianyuLive:
                 quantity=current.quantity or 1,
                 delivery_payload=delivery_payload,
                 pool_id=item_config.get("pool_id", "redeem"),
+                route_proof=current.route_proof,
             )
             if reservation.status in {"delivered", "manual_review", "cancelled", "expired"}:
                 return reservation.status
@@ -2265,17 +2346,22 @@ class XianyuLive:
             reservation = self.delivery_store.claim_order_for_send(order_key)
             if reservation is None:
                 return "busy"
-            text = self._delivery_text(reservation)
-
             async def verify_before_attempt():
-                await self._reverify_order(reservation)
+                latest_detail = await self._reverify_order(reservation)
                 # Recheck local authorization after the platform API await and
                 # on every reconnect attempt, before any payload is sent.
-                self._refresh_products()
-                self._refresh_redeem_inventory()
-                latest_config = self.classify_item(reservation.item_id)
+                if is_advanced:
+                    latest_config = self._verified_route(reservation, latest_detail)
+                    if self.delivery_store.get_order(order_key) != reservation:
+                        raise OrderVerificationRejected("delivery_route_changed")
+                else:
+                    self._refresh_products()
+                    self._refresh_redeem_inventory()
+                    latest_config = self.classify_item(reservation.item_id)
                 if latest_config is None or latest_config.get("delivery") != reservation.delivery_type:
                     raise OrderVerificationRejected("unsupported_item")
+                if reservation.delivery_type == "material" and latest_config.get("payload") != reservation.payload:
+                    raise OrderVerificationRejected("material_payload_changed")
                 if reservation.delivery_type == "pan":
                     try:
                         latest_payload = self._pan_payload_for(latest_config)
@@ -2309,6 +2395,10 @@ class XianyuLive:
                     raise OrderVerificationRejected(reason)
 
             try:
+                image = None
+                if delivery_type in {"api", "image"}:
+                    reservation, image = await self._remote_payload(reservation, item_config, detail)
+                text = "" if image else self._delivery_text(reservation)
                 await self.send_text_reliably(
                     reservation.chat_id,
                     reservation.buyer_id,
@@ -2316,6 +2406,7 @@ class XianyuLive:
                     message_key=f"order:{order_key}",
                     before_attempt=verify_before_attempt,
                     allow_manual=True,
+                    **({"prepared_image": image} if image else {}),
                 )
                 self.delivery_store.mark_order_delivered(order_key)
             except OrderVerificationRejected as exc:
@@ -2611,6 +2702,9 @@ class XianyuLive:
         ):
             raise FileNotFoundError("manual reply image is unavailable")
         result = await asyncio.to_thread(self.xianyu.upload_media, media_path)
+        return self._uploaded_image_content(result)
+
+    def _uploaded_image_content(self, result):
         uploaded = result.get("object") if isinstance(result, dict) else None
         if not isinstance(uploaded, dict):
             raise RuntimeError("platform image upload response invalid")
@@ -2662,14 +2756,14 @@ class XianyuLive:
             "height": bounded_dimension(first.get("height")),
         }
 
-    async def send_msg(self, ws, cid, toid, text, message_uuid=None, media=None):
-        content = (
+    async def send_msg(self, ws, cid, toid, text, message_uuid=None, media=None, prepared_image=None):
+        content = prepared_image or (
             await self._outgoing_image_content(media)
             if media
             else {"contentType": 1, "text": {"text": text}}
         )
-        sent_media = self._sent_media_summary(content) if media else None
-        content_type = 2 if media else 1
+        sent_media = self._sent_media_summary(content) if media or prepared_image else None
+        content_type = content["contentType"]
         text_base64 = str(base64.b64encode(json.dumps(content).encode('utf-8')), 'utf-8')
         message_mid = generate_mid()
         msg = {
@@ -2746,7 +2840,7 @@ class XianyuLive:
 
     async def send_text_reliably(
         self, cid, toid, text, message_key=None, before_attempt=None,
-        allow_manual=False, media=None,
+        allow_manual=False, media=None, prepared_image=None,
     ):
         """Retry once after a real reconnection, reusing the same message UUID.
 
@@ -2779,13 +2873,15 @@ class XianyuLive:
                 send_kwargs = {"message_uuid": message_uuid}
                 if media:
                     send_kwargs["media"] = media
+                if prepared_image is not None:
+                    send_kwargs["prepared_image"] = prepared_image
                 return await self.send_msg(ws, cid, toid, text, **send_kwargs)
 
             try:
                 return await self._send_with_pacing(attempt_send)
             except Exception as exc:
                 last_error = exc
-                if isinstance(exc, (ManualTakeoverError, AutomationReplySuppressed)):
+                if isinstance(exc, (ManualTakeoverError, AutomationReplySuppressed, OrderVerificationRejected)):
                     raise
                 # Only tear down the exact connection this attempt used. If the
                 # connection was already replaced, clearing it or closing the
@@ -5225,6 +5321,7 @@ class XianyuLive:
     async def main(self):
         while True:
             fatal_auth_error = None
+            transaction_task = None
             try:
                 # Token 与最新内存 Cookie 必须先准备好，再发起 WebSocket 握手。
                 self.connection_restart_flag = False
@@ -5268,6 +5365,7 @@ class XianyuLive:
                     self.pending_order_scan_task = asyncio.create_task(
                         self._pending_order_scan_loop()
                     )
+                    transaction_task = asyncio.create_task(trade_sync.run(self))
                     self.last_delivery_retry_at = time.time()
                     self._schedule_delivery_task(self.retry_pending_deliveries())
 
@@ -5378,6 +5476,9 @@ class XianyuLive:
                     except asyncio.CancelledError:
                         pass
                     self.inbound_recovery_task = None
+                if transaction_task is not None:
+                    transaction_task.cancel()
+                    await asyncio.gather(transaction_task, return_exceptions=True)
                 if self.pending_order_scan_task:
                     self.pending_order_scan_task.cancel()
                     try:
@@ -5464,8 +5565,12 @@ if __name__ == '__main__':
     # 配置日志级别；生产默认不输出调试细节或异常变量诊断。
     log_level = os.getenv("LOG_LEVEL", "INFO").upper()
     logger.remove()  # 移除默认handler
+    sink = sys.stderr
+    if os.getenv("SAAS_MANAGED_WORKER_LOG") == "1" and os.getenv("XIAN_YU_DATA_DIR"):
+        from managed_logs import ShopLog
+        sink = ShopLog(os.environ["XIAN_YU_DATA_DIR"])
     logger.add(
-        sys.stderr,
+        sink,
         level=log_level,
         format="<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>",
         backtrace=False,

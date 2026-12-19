@@ -3,3 +3,7 @@
 
 # FastAPI/Starlette TestClient dependency; not installed on production-only hosts.
 httpx2==2.10.0
+
+# Offline cross-layer fixtures import the worker adapter and drive Chromium.
+loguru==0.7.3
+playwright==1.55.0

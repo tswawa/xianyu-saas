@@ -28,4 +28,4 @@ if [[ ! -f worker/.env ]]; then
 fi
 
 echo "开发依赖已安装。先编辑 config/saas.env 和 worker/.env，再按 docs/NEW_UBUNTU_HANDOFF.md 启动。"
-echo "首次运行 UI 测试前执行: npx playwright install --with-deps chromium"
+echo "首次运行 UI 测试前执行: npx playwright install --with-deps chromium && backend/.venv/bin/python -m playwright install chromium"

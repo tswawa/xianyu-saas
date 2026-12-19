@@ -336,26 +336,39 @@ class UserAIConnections:
                 self._check_source(source)
             if expires is not None and int(self.ai_service.clock()) >= expires:
                 raise AIServiceError("verification_invalid", 409)
-            values = tuple(saved[name] for name in (
-                "provider", "base_url", "model", "api_key_configured", "connection_status",
-                "revision", "key_revision", "last_error_code", "nonce", "ciphertext",
-            ))
-            if current is None:
-                cursor = self.db.con.execute(
-                    "INSERT INTO user_ai_connections (user_id, " + _PUBLIC_COLUMNS + ", nonce, ciphertext) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO NOTHING",
-                    (uid, *values),
-                )
-            else:
-                cursor = self.db.con.execute(
-                    "UPDATE user_ai_connections SET provider=?, base_url=?, model=?, api_key_configured=?, "
-                    "connection_status=?, revision=?, key_revision=?, last_error_code=?, nonce=?, ciphertext=? "
-                    "WHERE user_id=? AND revision=?",
-                    (*values, uid, previous["revision"]),
-                )
-            if cursor.rowcount != 1:
-                raise AIServiceError("revision_conflict", 409)
+            self._write_locked(uid, previous, saved)
         return self._metadata(saved)
+
+    def _write_locked(self, uid: int, previous: dict, saved: dict) -> None:
+        """CAS inside the caller's transaction (also used for profile activation)."""
+        values = tuple(saved[name] for name in (
+            "provider", "base_url", "model", "api_key_configured", "connection_status",
+            "revision", "key_revision", "last_error_code", "nonce", "ciphertext",
+        ))
+        if not previous["initialized"]:
+            cursor = self.db.con.execute(
+                "INSERT INTO user_ai_connections (user_id, " + _PUBLIC_COLUMNS + ", nonce, ciphertext) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO NOTHING",
+                (uid, *values),
+            )
+        else:
+            cursor = self.db.con.execute(
+                "UPDATE user_ai_connections SET provider=?, base_url=?, model=?, api_key_configured=?, "
+                "connection_status=?, revision=?, key_revision=?, last_error_code=?, nonce=?, ciphertext=? "
+                "WHERE user_id=? AND revision=?",
+                (*values, uid, previous["revision"]),
+            )
+        if cursor.rowcount != 1:
+            raise AIServiceError("revision_conflict", 409)
+
+    def _verified_row(self, uid: int, current: dict, connection: dict) -> dict:
+        """Re-encrypt a verified candidate or authenticated snapshot at fresh revisions."""
+        saved = {"provider": connection["provider"], "base_url": connection["base_url"],
+                 "model": connection["model"], "api_key_configured": bool(connection["api_key"]),
+                 "connection_status": "verified", "revision": current["revision"] + 1,
+                 "key_revision": current["key_revision"] + 1, "last_error_code": ""}
+        saved["nonce"], saved["ciphertext"] = self._encrypt(uid, saved, connection["api_key"])
+        return saved
 
     @_guard
     def test(self, user_id: int, *, provider: str, base_url: str, model: str, api_key: str = "",
@@ -379,15 +392,18 @@ class UserAIConnections:
             payload["thinking"] = {"type": "disabled"}
         if not routing_session:
             routing_session = self.ai_service._routing_session(("user", candidate["uid"]), payload["messages"])
-        response = self.ai_service._request_json(
+
+        def check_revision():
+            if self.read(candidate["uid"])["revision"] != candidate["revision"]:
+                raise AIServiceError("revision_conflict", 409)
+            if candidate["source"] is not None:
+                self._check_source(candidate["source"])
+
+        self.ai_service._request_customer_text(
             candidate["provider"], candidate["base_url"], candidate["model"], candidate["api_key"],
-            payload, routing_session=routing_session,
+            payload, routing_session=routing_session, before_retry=check_revision,
         )
-        self.ai_service._response_text(response)
-        if self.read(candidate["uid"])["revision"] != candidate["revision"]:
-            raise AIServiceError("revision_conflict", 409)
-        if candidate["source"] is not None:
-            self._check_source(candidate["source"])
+        check_revision()
         return {"ok": True, "status": "verified", "verification_token": self._issue_token(candidate),
                 "expires_in": VERIFICATION_TTL_SECONDS}
 
@@ -405,11 +421,7 @@ class UserAIConnections:
                 raise AIServiceError("source_revision_conflict", 409, "来源连接已更新，请重新测试") from exc
             raise
         expires = self._verify_token(verification_token, candidate)
-        saved = {"provider": candidate["provider"], "base_url": candidate["base_url"],
-                 "model": candidate["model"], "api_key_configured": bool(candidate["api_key"]),
-                 "connection_status": "verified", "revision": candidate["revision"] + 1,
-                 "key_revision": candidate["key_revision"], "last_error_code": ""}
-        saved["nonce"], saved["ciphertext"] = self._encrypt(candidate["uid"], saved, candidate["api_key"])
+        saved = self._verified_row(candidate["uid"], candidate["current"], candidate)
         return self._commit(candidate["uid"], candidate["current"], saved,
                             source=candidate["source"], expires=expires)
 

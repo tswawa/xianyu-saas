@@ -44,6 +44,7 @@ from ai_provider_adapters import (
     normalize_provider,
     parse_response,
     provider_spec,
+    provider_token_usage,
 )
 from ai_reply_engine import (
     ReplyEngineError,
@@ -107,6 +108,8 @@ ERROR_MESSAGES = {
     "authentication_failed": "模型服务鉴权失败",
     "model_not_found": "模型不存在或不可用",
     "rate_limited": "模型服务请求过于频繁",
+    "provider_rejected": "模型服务未接受请求，请检查连接和模型配置",
+    "transport_invalid": "模型服务安全连接或传输协议异常",
     "timeout": "模型服务响应超时",
     "response_invalid": "模型服务响应格式无效",
     "service_unavailable": "模型服务暂时不可用",
@@ -124,6 +127,10 @@ class AIServiceError(RuntimeError):
         self.code = safe_code
         self.status_code = int(status_code)
         super().__init__(message or ERROR_MESSAGES.get(safe_code, "AI 服务暂时不可用"))
+
+
+class _TransientTextFailure(AIServiceError):
+    """Only explicitly classified transport/provider failures allow a second destination."""
 
 
 def _agent_public_text(value: Any, secret_values=(), *, limit: int = 6000) -> str:
@@ -734,6 +741,7 @@ class AIService:
         self.resolver = socket.getaddrinfo if resolver is None else resolver
         self.requester = requester
         self.user_connections = None
+        self.model_profiles = None
 
     @staticmethod
     def _scope(user_id: int, shop_account_id: int, account_key: str) -> tuple[int, int, str]:
@@ -805,7 +813,8 @@ class AIService:
                     info = os.lstat(current)
                 except FileNotFoundError:
                     continue
-                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+                        or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                     raise OSError("unsafe account directory")
         except (OSError, ValueError) as exc:
             raise AIServiceError("credential_unavailable", 503) from exc
@@ -933,7 +942,11 @@ class AIService:
             raise AIServiceError("address_unsafe", 400)
         try:
             addresses = self.resolver(host, port, type=socket.SOCK_STREAM)
-        except (OSError, socket.gaierror) as exc:
+        except socket.gaierror as exc:
+            if exc.errno == socket.EAI_AGAIN:
+                raise _TransientTextFailure("service_unavailable", 503) from None
+            raise AIServiceError("service_unavailable", 503) from None
+        except OSError as exc:
             raise AIServiceError("service_unavailable", 503) from exc
         if not addresses:
             raise AIServiceError("service_unavailable", 503)
@@ -978,6 +991,7 @@ class AIService:
         agent: bool = False,
         response_headers: dict | None = None,
         resolved_target=None,
+        before_send: Callable[[], None] | None = None,
     ) -> tuple[int, bytes]:
         """Resolve, validate and connect to the same numeric address set.
 
@@ -1041,6 +1055,8 @@ class AIService:
                     timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
                     timer.daemon = True
                     timer.start()
+                if before_send is not None:
+                    before_send()
                 request_started = True
                 connection.request("POST", target, body=body, headers=request_headers)
                 response = connection.getresponse()
@@ -1061,12 +1077,14 @@ class AIService:
             except AIServiceError:
                 raise
             except (TimeoutError, socket.timeout) as exc:
-                raise AIServiceError("timeout", 504) from exc
+                raise _TransientTextFailure("timeout", 504) from exc
             except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
                 if agent and time.monotonic() >= deadline:
                     raise AgentProviderError("timeout", 504, "模型传输达到总 I/O 超时，未自动重试", source="transport") from None
                 if agent and request_started:
                     raise AgentProviderError("transport_failed", 502, "模型请求已发出但传输失败，未自动重试", source="transport") from None
+                if not agent and isinstance(exc, (ssl.SSLError, http.client.HTTPException)):
+                    raise AIServiceError("transport_invalid", 502) from None
                 last_error = exc
             finally:
                 if timer is not None:
@@ -1075,7 +1093,7 @@ class AIService:
                     connection.close()
                 elif raw_socket is not None:
                     raw_socket.close()
-        raise AIServiceError("service_unavailable", 503) from last_error
+        raise _TransientTextFailure("service_unavailable", 503) from last_error
 
     def _call_requester(self, url: str, api_key: str, payload: dict, headers: dict) -> dict:
         if self.requester is None:
@@ -1097,7 +1115,50 @@ class AIService:
         identity = _json_bytes({"scope": scope, "first_user": first_user})
         return "saas-" + hmac.new(signing, b"routing-session\0" + identity, hashlib.sha256).hexdigest()
 
-    def _request_json(self, provider: str, base_url: str, model: str, api_key: str, payload: dict, *, routing_session: str = "") -> dict:
+    def _record_usage(self, uid, provider, model, result, *, fallback=False):
+        if self.model_profiles is None or uid is None or not isinstance(result, dict) or result.get("error"):
+            return
+        try:
+            usage = provider_token_usage(provider, result)
+            self.model_profiles.record(uid, provider, model, usage, fallback=fallback)
+        except (AIServiceError, ProviderAdapterError):
+            # Metering failures must never replay a generation or an Agent turn.
+            pass
+
+    def _request_customer_text(
+        self, provider: str, base_url: str, model: str, api_key: str, payload: dict, *,
+        routing_session: str, before_retry: Callable[[], None], usage_user_id: int | None = None,
+        deadline: float | None = None,
+    ) -> str:
+        """Retry a truncated text generation once, never a tool call or forwarded payload."""
+        timeout = 60 if deadline is None else max(1, deadline - time.monotonic())
+        if deadline is None:
+            deadline = time.monotonic() + 40  # Worker waits 45s for the internal HTTP reply.
+        try:
+            result = self._request_json(
+                provider, base_url, model, api_key, payload, routing_session=routing_session,
+                usage_user_id=usage_user_id, timeout=timeout, before_send=before_retry,
+            )
+        except AIServiceError as exc:
+            if (exc.code != "output_truncated" or provider != "openai_chat_completions"
+                    or payload["max_tokens"] >= 4096):
+                raise
+            before_retry()
+            remaining = deadline - time.monotonic()
+            if remaining < 5:
+                raise
+            result = self._request_json(
+                provider, base_url, model, api_key, {**payload, "max_tokens": 4096},
+                routing_session=routing_session, timeout=remaining,
+                usage_user_id=usage_user_id, before_send=before_retry,
+            )
+        return self._response_text(result)
+
+    def _request_json(
+        self, provider: str, base_url: str, model: str, api_key: str, payload: dict, *,
+        routing_session: str = "", timeout: float = 60, usage_user_id: int | None = None,
+        fallback: bool = False, before_send: Callable[[], None] | None = None,
+    ) -> dict:
         try:
             clean_provider = normalize_provider(provider)
             request_data = build_request(clean_provider, base_url, model, api_key, payload)
@@ -1108,35 +1169,53 @@ class AIService:
             request_data["headers"]["x-opencode-session"] = routing_session
         if self.requester is not None:
             self._validate_target(request_data["url"], allow_loopback=allow_loopback)
+            if before_send is not None:
+                before_send()
             try:
                 result = self._call_requester(
                     request_data["url"], api_key, request_data["payload"], request_data["headers"]
                 )
-                return parse_response(clean_provider, result)
+            except TimeoutError:
+                raise _TransientTextFailure("timeout", 504) from None
             except ProviderAdapterError as exc:
-                raise AIServiceError(exc.code, 502, str(exc)) from exc
-        encoded = _json_bytes(request_data["payload"])
-        if len(encoded) > MAX_REQUEST_BYTES:
-            raise AIServiceError("invalid_payload", 413)
-        status_code, body = self._request_pinned(
-            request_data["url"],
-            encoded,
-            {**request_data["headers"], "User-Agent": "xianyu-saas-ai-proxy/2"},
-            allow_loopback=allow_loopback,
-        )
+                raise AIServiceError(exc.code, 502) from None
+            except AIServiceError as exc:
+                if (exc.code, exc.status_code) in {("timeout", 504), ("rate_limited", 429), ("service_unavailable", 503)}:
+                    raise _TransientTextFailure(exc.code, exc.status_code) from None
+                raise
+            except Exception:
+                raise AIServiceError("service_unavailable", 503) from None
+            status_code, body = result[:2] if isinstance(result, tuple) and len(result) >= 2 else (200, result)
+            if type(status_code) is not int:
+                raise AIServiceError("response_invalid", 502)
+        else:
+            encoded = _json_bytes(request_data["payload"])
+            if len(encoded) > MAX_REQUEST_BYTES:
+                raise AIServiceError("invalid_payload", 413)
+            status_code, body = self._request_pinned(
+                request_data["url"],
+                encoded,
+                {**request_data["headers"], "User-Agent": "xianyu-saas-ai-proxy/2"},
+                allow_loopback=allow_loopback, timeout=timeout, before_send=before_send,
+            )
         if status_code in {401, 403}:
             # Provider credentials are independent of the browser login session.
             raise AgentProviderError("authentication_failed", upstream_status=status_code)
         if status_code == 404:
             raise AIServiceError("model_not_found", 400)
         if status_code == 429:
-            raise AIServiceError("rate_limited", 429)
+            raise _TransientTextFailure("rate_limited", 429)
         if 300 <= status_code < 400:
             raise AIServiceError("address_unsafe", 400)
+        if status_code == 408:
+            raise _TransientTextFailure("timeout", 504)
+        if status_code in {500, 502, 503, 504}:
+            raise _TransientTextFailure("service_unavailable", 503)
         if status_code < 200 or status_code >= 300:
-            raise AIServiceError("service_unavailable", 503)
+            raise AIServiceError("provider_rejected", 502)
         try:
-            result = json.loads(body)
+            result = json.loads(body) if isinstance(body, (bytes, str)) else body
+            self._record_usage(usage_user_id, clean_provider, model, result, fallback=fallback)
             return parse_response(clean_provider, result)
         except ProviderAdapterError as exc:
             raise AIServiceError(exc.code, 502, str(exc)) from exc
@@ -1176,7 +1255,7 @@ class AIService:
 
     def _request_agent_json(self, provider: str, base_url: str, model: str, api_key: str,
                             messages: list, tools: list, *, output_tokens: int | None = None,
-                            routing_session: str = "") -> dict:
+                            routing_session: str = "", usage_user_id: int | None = None) -> dict:
         """Functions-only Agent transport; never route errors through客服 fallback."""
         try:
             clean_provider = normalize_provider(provider)
@@ -1242,6 +1321,7 @@ class AIService:
             result = agent_json_loads(body) if isinstance(body, (bytes, str)) else body
             if isinstance(result, dict) and result.get("error"):
                 raise _agent_upstream_error(status, result, response_headers, api_key)
+            self._record_usage(usage_user_id, clean_provider, model, result)
             return parse_agent_response(clean_provider, result, tools)
         except ProviderAdapterError as exc:
             request_id = _agent_header_request_id(response_headers)
@@ -1272,7 +1352,8 @@ class AIService:
                 budget = int(raw_budget)
             try:
                 result = self._request_agent_json(connection["provider"], connection["base_url"], connection["model"],
-                                                   connection["api_key"], messages, tools, output_tokens=budget)
+                                                   connection["api_key"], messages, tools, output_tokens=budget,
+                                                   usage_user_id=scope[0])
             finally:
                 # Discard late successes AND errors from a deleted/replaced key
                 # or connection. The runner separately checks shop generation.
@@ -1401,7 +1482,12 @@ class AIService:
         clean_model = _bounded_text(model, 200, required=True)
         candidate_key, replacing = self._candidate_key(scope, metadata, clean_provider, api_key)
         key_revision = int(metadata["key_revision"]) + (1 if replacing else 0)
-        response = self._request_json(
+
+        def check_revision():
+            if self.get_connection(*scope)["revision"] != metadata["revision"]:
+                raise AIServiceError("revision_conflict", 409)
+
+        self._request_customer_text(
             clean_provider,
             normalized_url,
             clean_model,
@@ -1417,8 +1503,9 @@ class AIService:
                    and clean_model.lower() in {"deepseek-v4-flash", "deepseek-v4-pro"} else {}),
             },
             routing_session=self._routing_session(scope, [{"role": "user", "content": "Connection test."}]),
+            before_retry=check_revision,
         )
-        self._response_text(response)
+        check_revision()
         return {
             "ok": True,
             "status": "verified",
@@ -1599,7 +1686,7 @@ class AIService:
         response = self._request_json(
             connection["provider"], connection["base_url"], connection["model"],
             connection["api_key"], outbound,
-            routing_session=self._routing_session(scope, outbound.get("messages", [])),
+            routing_session=self._routing_session(scope, outbound.get("messages", [])), usage_user_id=scope[0],
         )
         self._ensure_connection_generation(scope, generation)
         self._response_text(response)
@@ -2021,16 +2108,48 @@ class AIService:
     def _chat(self, scope, messages: list[dict], *, max_tokens: int = 500) -> str:
         generation = self._connection_generation(scope)
         connection = self.get_runtime_connection(*scope)
-        payload = {"stream": False, "messages": messages,
-                   "temperature": 0.2, "max_tokens": max(1, min(int(max_tokens), 1200))}
-        if connection["provider"] == "openai_chat_completions" and connection["model"].lower() in {"deepseek-v4-flash", "deepseek-v4-pro"}:
-            payload["thinking"] = {"type": "disabled"}
-        response = self._request_json(
-            connection["provider"], connection["base_url"], connection["model"], connection["api_key"], payload,
-            routing_session=self._routing_session(scope, messages),
-        )
-        self._ensure_connection_generation(scope, generation)
-        return self._response_text(response)
+        uid = scope[0]
+        profiles = self.model_profiles if generation[0] == "user" else None
+        route = profiles.route(uid, generation[1]) if profiles is not None else None
+        session = self._routing_session(scope, messages)
+        deadline = time.monotonic() + 40
+
+        def check_route():
+            self._ensure_connection_generation(scope, generation)
+            if profiles is not None and profiles.route(uid, generation[1]) != route:
+                raise AIServiceError("revision_conflict", 409)
+
+        def payload_for(target):
+            payload = {"stream": False, "messages": messages,
+                       "temperature": 0.2, "max_tokens": max(1, min(int(max_tokens), 1200))}
+            if (target["provider"] == "openai_chat_completions"
+                    and target["model"].lower() in {"deepseek-v4-flash", "deepseek-v4-pro"}):
+                payload["thinking"] = {"type": "disabled"}
+            return payload
+
+        try:
+            text = self._request_customer_text(
+                connection["provider"], connection["base_url"], connection["model"], connection["api_key"],
+                payload_for(connection), routing_session=session, before_retry=check_route, usage_user_id=uid,
+                deadline=deadline - 15 if route and route[1] else None,
+            )
+        except _TransientTextFailure:
+            # Only this internal text path may send the same input to a second
+            # provider. Probes, forwarded payloads and native tools never enter it.
+            if not route or not route[1]:
+                raise
+            check_route()
+            other = profiles.secondary(uid, generation[1], route)
+            remaining = deadline - time.monotonic()
+            if remaining < 5:
+                raise
+            result = self._request_json(
+                other["provider"], other["base_url"], other["model"], other["api_key"], payload_for(other),
+                routing_session=session, timeout=remaining, before_send=check_route, usage_user_id=uid, fallback=True,
+            )
+            text = self._response_text(result)
+        check_route()
+        return text
 
     def extract_knowledge(
         self, user_id: int, shop_account_id: int, account_key: str, item_id: str, source_text: str,

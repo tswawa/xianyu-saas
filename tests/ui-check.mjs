@@ -905,6 +905,15 @@ function createServer() {
       }
       if (req.headers["x-shop-account"]) fixtures.shopAccountHeaders.push(String(req.headers["x-shop-account"]));
       if (apiPath === "/api/me") return json(res, fixtures.me);
+      if (req.method === "GET" && apiPath === "/api/settings/ai/model-profiles") {
+        return json(res, { profiles: [], verified: false, usage: { models: [] }, revision: 0, version: 0 });
+      }
+      if (req.method === "GET" && apiPath === "/api/bot/storage") {
+        return json(res, { sizes: { database: 1024, logs: 0, archives: 0, files: 0 }, archive_count: 0 });
+      }
+      if (req.method === "GET" && apiPath.endsWith("/buyer-note")) {
+        return json(res, { note: "", tags: [], revision: 0, item_id: "100001" });
+      }
       if (apiPath === "/api/auth/password" && req.method === "POST") {
         fixtures.passwordRequests.push(payload);
         return json(res, { ok: true, other_sessions_revoked: true });
@@ -1199,6 +1208,11 @@ function createServer() {
       }
       if (apiPath === "/api/bot/summary" && req.method === "GET") {
         return json(res, fixtures.summary);
+      }
+      if (apiPath === '/api/bot/trades/analytics' && req.method === 'GET') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ shops: [] }));
+        return;
       }
       if (apiPath === "/api/bot/analytics" && req.method === "GET") {
         const days = Number(new URL(req.url, "http://127.0.0.1").searchParams.get("period") || 1);
@@ -2224,7 +2238,9 @@ async function checkOrderManagement(browser, baseUrl) {
       reason_code: group.value === "manual" ? "inventory_empty" : "",
       reason_label: group.value === "manual" ? "库存不足，请核对后处理" : "",
       created_at: new Date(Date.UTC(2026, 8, 5, 10, 0, index)).toISOString(), updated_at: "",
-      verified_at: "2026-09-05T10:00:00Z", delivered_at: "", platform_shipped_at: "",
+      verified_at: "2026-09-05T10:00:00Z",
+      delivered_at: group.value === "sent" ? "2026-09-05T10:01:01Z" : "",
+      platform_shipped_at: index === 55 ? "2026-09-05T10:01:02Z" : "",
       delivery_type_label: "卡密", platform_status_label: "核验时待发货" };
   };
   fixtures.orders = Array.from({ length: 62 }, (_, index) => makeOrder(index));
@@ -2258,10 +2274,17 @@ async function checkOrderManagement(browser, baseUrl) {
     const firstKey = await orderRows().first().getAttribute("data-order-key");
     await page.locator("#orderList [data-order-toggle]").first().click();
     assert.equal(await page.locator("#orderList [data-order-toggle]").first().getAttribute("aria-expanded"), "true");
+    const steps = page.locator("#orderList .orders-step");
+    assert.deepEqual(await steps.locator(".badge").allTextContents(), ["核验时待发货", "已发送", "未确认"]);
+    assert.match(await page.locator("#orderList .orders-shipping-note").innerText(), /避免重复发送/);
     await page.evaluate(() => { window.__orderCopies = []; Object.defineProperty(navigator.clipboard, "writeText", { configurable: true, value: async (text) => window.__orderCopies.push(text) }); });
     await page.locator("#orderList [data-order-copy]").first().click();
     assert.deepEqual(await page.evaluate(() => window.__orderCopies), ["429175119103700061"]);
     await page.locator("#orderList [data-order-toggle]").first().click();
+    await orderRows().nth(6).locator("[data-order-toggle]").first().click();
+    assert.deepEqual(await steps.locator(".badge").allTextContents(), ["核验时待发货", "已发送", "已标记"]);
+    assert.equal(await steps.locator("time").count(), 3);
+    assert.equal(await page.locator("#orderList .orders-shipping-note.is-pending").count(), 0);
     await page.click("#ordersNext");
     await settled();
     assert.notEqual(await orderRows().first().getAttribute("data-order-key"), firstKey);
@@ -3212,9 +3235,8 @@ async function checkConnectionFlows(browser, baseUrl) {
         const nextProduct = page.locator("#aiProductList [data-ai-product]:not(.is-active)").first();
         const nextId = await nextProduct.getAttribute("data-ai-product");
         const knowledge = responseFor(`/api/bot/ai/products/${nextId}/knowledge`);
-        const versions = responseFor(`/api/bot/ai/products/${nextId}/versions`);
         await nextProduct.click();
-        await Promise.all([knowledge, versions]);
+        await knowledge;
         await page.waitForSelector("#aiKnowledgeContent:enabled");
         await page.fill("#aiKnowledgeContent", "新商品未保存草稿");
         await page.fill("#aiPreviewInput", "新商品正在生成的问题");
@@ -3281,10 +3303,8 @@ function resourceRow(account, values = {}) {
 async function assertHomeOverviewLayout(page, label) {
   assert.equal(await page.locator('.home-quick-actions').count(), 0, 'removed overview shortcuts must not remain hidden in the DOM');
   assert.equal(await page.locator('#homeStatCards + .overview-grid-2col').count(), 1, 'overview content follows the statistics without four shortcut buttons');
-  const empty = page.locator('#attentionList .attention-empty');
-  assert.equal(await empty.innerText(), '当前没有需要处理的事项', 'empty attention retains its explanatory text');
-  assert.equal(await empty.locator('svg').count(), 0, 'only the empty-state circle icon is removed');
-  assert.equal(await empty.evaluate((node) => getComputedStyle(node).textAlign), 'center');
+  assert.equal(await page.locator('#attentionPanel').isVisible(), false, 'no empty reminders card');
+  assert.equal(await page.locator('#handledAlerts').isVisible(), false, 'no empty history');
   assert.equal(await page.locator('.home-resources-heading').count(), 1);
   assert.ok(await page.locator('#homeResourceTitle use').evaluate((node) => node.getBBox().width > 0), 'resource heading must not reserve space for a missing icon');
   const viewport = page.viewportSize();
@@ -3581,8 +3601,10 @@ async function checkHomeAlerts(browser, baseUrl) {
     await page.locator('[data-attention-toggle="att_aaaaaaaaaaaaaaaaaaaaaaaa"]').click();
     await page.waitForFunction(() => document.querySelector("#attentionCount")?.textContent === "0");
     await reloadHome();
-    assert.equal(await page.locator('#attentionList .attention-empty').count(), 0, 'resolved real attention remains an actionable history row');
-    assert.equal(await page.locator('#attentionList .attention-row > svg use[href$="#circle-check"]').count(), 1, 'real resolved-attention icons are not removed with the empty-state icon');
+    assert.equal(await page.locator('#attentionPanel').isVisible(), false);
+    assert.equal(await page.locator('#handledList .attention-row').isVisible(), false);
+    await page.locator('#handledAlerts summary').click();
+    assert.equal(await page.locator('#handledList .attention-row > svg use[href$="#circle-check"]').count(), 1, 'handled rows can be reopened');
     assert.equal(await page.locator('[data-attention-toggle]').getAttribute("aria-pressed"), "true", "processed status survives copy normalization and reload");
     await page.locator('[data-attention-toggle]').click();
     await page.waitForFunction(() => document.querySelector("#attentionCount")?.textContent === "1");
@@ -3659,13 +3681,13 @@ async function checkHomeAlerts(browser, baseUrl) {
     assert.equal(await requeueButton.innerText(), "重新处理");
     assert.equal(await page.locator("#attentionList [data-view]").count(), 0, "the requeue row does not navigate away");
     await requeueButton.click();
-    await page.waitForFunction(() => /当前没有需要处理的事项/.test(document.querySelector("#attentionList")?.textContent || ""));
+    await page.waitForFunction(() => document.querySelector('#attentionPanel')?.hidden);
     assert.equal(fixtures.inboundRequeues, 1, "one click sends one requeue request");
     assert.equal(await page.locator("#attentionCount").innerText(), "0");
 
     fixtures.attention = [];
     await reloadHome();
-    assert.match(await page.locator("#attentionList").innerText(), /当前没有需要处理的事项/);
+    assert.equal(await page.locator('#attentionPanel').isVisible(), false);
     assert.equal(await page.locator("#attentionCount").innerText(), "0");
     await assertHomeOverviewLayout(page, 'recovered attention overview');
     fixtures.orders.unshift({ ...orderRows[0], order_key: "home-newest", item_title: "五秒刷新出现的新订单", created_at: "2026-09-19T10:01:00Z" });
@@ -6094,13 +6116,13 @@ async function checkShopLifecycle(browser, baseUrl) {
   ];
   const username = fixtures.me.username;
   fixtures.resourceRowsByUser = { [username]: rows };
-  fixtures.version = { ...fixtures.version, version: "0.5.1" };
+  fixtures.version = { ...fixtures.version, version: releaseNoticeSource.version };
   const directory = path.join(resultRoot, "shop-lifecycle");
   fs.mkdirSync(directory, { recursive: true });
   const { page, evidence } = await desktopContractPage(browser, baseUrl);
   try {
     await desktopLogin(page, username);
-    await page.waitForFunction(() => document.querySelector("#versionBadgeButton")?.textContent.includes("0.5.1"));
+    await page.waitForFunction((version) => document.querySelector("#versionBadgeButton")?.textContent.includes(version), releaseNoticeSource.version);
     await openView(page, "shops");
     await page.waitForSelector("#shopResourcesBody .resource-total-uptime");
     assert.equal(await page.locator("#shopResourcesBody tr").count(), 4);
@@ -6139,7 +6161,7 @@ async function checkShopLifecycle(browser, baseUrl) {
     assert.equal(await page.locator("#homeResourceBody .resource-total-uptime").first().textContent(), "1天1小时");
     assert.equal(await page.locator("#homeResourceBody .resource-authorization-count").first().textContent(), "本版重授权 3 次");
     assertDesktopEvidence(evidence);
-    const proof = { ok: true, scope: "shop-lifecycle", version: "0.5.1", desktop_widths: [1920, 1440, 1366, 1280, 1024],
+    const proof = { ok: true, scope: "shop-lifecycle", version: releaseNoticeSource.version, desktop_widths: [1920, 1440, 1366, 1280, 1024],
       cases: ["cumulative-kept-after-reauth", "current-process-independent", "authorization-age-independent", "legacy-count-since-version", "new-first-authorization", "paused-total-kept", "unknown-not-zero", "home-and-shops-consistent"],
       files: Object.fromEntries(["frontend/assets/app.js", "frontend/assets/app.css", "frontend/index.html"].map(name => [name, createHash("sha256").update(fs.readFileSync(path.join(repoRoot, name))).digest("hex")])) };
     fs.writeFileSync(path.join(directory, "results.json"), JSON.stringify(proof, null, 2));
@@ -6152,7 +6174,7 @@ async function checkShopLifecycle(browser, baseUrl) {
 
 async function checkReleaseNotice(browser, baseUrl) {
   const saved = { ...fixtures };
-  fixtures.version = { ...structuredClone(fixtures.version), version: "0.5.1" };
+  fixtures.version = { ...structuredClone(fixtures.version), version: releaseNoticeSource.version };
   fixtures.releaseNoticeRequired = true;
   fixtures.releaseNoticeAcknowledgements = new Map();
   fixtures.releaseNoticeReads = [];
@@ -6172,7 +6194,7 @@ async function checkReleaseNotice(browser, baseUrl) {
     });
     await desktopLogin(page, fixtures.me.username);
     await waitOpen();
-    assert.equal(await page.locator("#releaseNoticeVersion").textContent(), "v0.5.1");
+    assert.equal(await page.locator("#releaseNoticeVersion").textContent(), `v${releaseNoticeSource.version}`);
     assert.equal(await page.locator("#releaseNoticeSubtitle").count(), 0, "removed promotional subtitle must not render or leave a placeholder");
     assert.equal(await page.locator("#releaseNoticeHighlights li").count(), 4);
     assert.match(await page.locator("#releaseNoticeDialog").innerText(), /电子商务交流群/);
@@ -6238,15 +6260,16 @@ async function checkReleaseNotice(browser, baseUrl) {
     pendingAck = null;
     await page.waitForSelector("#releaseNoticeDialog", { state: "hidden" });
     assert.equal(fixtures.releaseNoticeAckRequests.length, previousPosts + 1, "duplicate clicks send exactly one confirmation");
-    assert.deepEqual(fixtures.releaseNoticeAckRequests.at(-1).payload, { version: "0.5.1", acknowledged: true });
+    assert.deepEqual(fixtures.releaseNoticeAckRequests.at(-1).payload, { version: releaseNoticeSource.version, acknowledged: true });
     await page.reload({ waitUntil: "networkidle" });
     assert.equal(await page.locator("#releaseNoticeDialog").isVisible(), false);
     assert.equal(await page.evaluate(() => Object.keys(localStorage).some(key => /release.*notice|notice.*ack/i.test(key))), false, "server acknowledgement is not a browser-only marker");
-    fixtures.version.version = "0.5.2";
+    const nextVersion = releaseNoticeSource.version.replace(/\d+$/, value => String(Number(value) + 1));
+    fixtures.version.version = nextVersion;
     fixtures.version.release_notes = '<img src=x onerror="window.__noticeInjected=true"> 新版本更新记录';
     await page.reload({ waitUntil: "networkidle" });
     await waitOpen();
-    assert.equal(await page.locator("#releaseNoticeVersion").textContent(), "v0.5.2");
+    assert.equal(await page.locator("#releaseNoticeVersion").textContent(), `v${nextVersion}`);
     assert.match(await page.locator("#releaseNoticeNotes").textContent(), /新版本更新记录/);
     assert.equal(await page.locator("#releaseNoticeNotes img").count(), 0);
     assert.equal(await page.evaluate(() => window.__noticeInjected), undefined);
@@ -6262,7 +6285,7 @@ async function checkReleaseNotice(browser, baseUrl) {
     pendingAck = null;
     await page.waitForTimeout(200);
     assert.equal(await page.locator("#releaseNoticeDialog").isVisible(), true, "late previous-user confirmation cannot dismiss the new user's notice");
-    assert.equal(fixtures.releaseNoticeAcknowledgements.has("notice-second-owner:0.5.2"), false);
+    assert.equal(fixtures.releaseNoticeAcknowledgements.has(`notice-second-owner:${nextVersion}`), false);
     secondTab = await page.context().newPage();
     await routeOfflineMock(secondTab, baseUrl, evidence.externalRequests);
     await secondTab.goto(baseUrl, { waitUntil: "networkidle" });
@@ -6501,7 +6524,7 @@ async function run() {
     assert.equal(await page.locator("#headerPlanBadge, #membershipCurrentBadge, #vipNavButton, #chatAiUpgrade, [data-panel=vip]").count(), 0, "membership and upgrade controls must not exist");
     assert.equal(await page.locator("#accountTabs").getAttribute("aria-label"), "当前店铺：海风数字店", "topbar tabs must expose the active shop");
     assert.equal(await page.locator("#accountTabs .account-tab.is-active .account-tab-name").textContent(), "海风数字店");
-    assert.deepEqual(await page.locator("#sideNav .side-nav-item").allTextContents(), ["店铺概览", "智能客服", "商品与发货", "订单管理", "智能运维"], "primary navigation is grouped into business domains");
+    assert.deepEqual(await page.locator("#sideNav .side-nav-item").allTextContents(), ["店铺概览", "智能客服", "商品与发货", "订单管理", "消息通知", "智能运维"], "primary navigation is grouped into business domains");
     assert.equal(await page.locator('#sideNav [data-view="chat"], #sideNav [data-view="goods"], #sideNav [data-view="orders"]').count(), 3, "chat, fulfillment and orders remain primary owner tools");
     assert.equal(await page.locator('[data-panel="chat"]:not([hidden]), [data-panel="goods"]:not([hidden]), [data-panel="orders"]:not([hidden])').count(), 0, "inactive panels stay hidden while the dashboard is active");
     assert.deepEqual(await page.locator(".sidebar-bottom [data-view] .side-nav-tooltip").allTextContents(), ["店铺管理", "系统设置"], "shop management and unified settings stay in the sidebar footer");
@@ -7377,6 +7400,7 @@ async function run() {
       const rightRect = right?.getBoundingClientRect();
       return {
         viewportWidth: innerWidth,
+        availableWidth: panel.parentElement.clientWidth - parseFloat(getComputedStyle(panel.parentElement).paddingLeft) - parseFloat(getComputedStyle(panel.parentElement).paddingRight),
         panelWidth: panelRect?.width || 0,
         leftWidth: leftRect?.width || 0,
         rightWidth: rightRect?.width || 0,
@@ -7388,7 +7412,7 @@ async function run() {
       };
     });
     const layout1440 = await measureAutomationLayout();
-    assert.ok(Math.abs(layout1440.panelWidth - 1152) <= 2, `1440px automation panel should cap near 1152px: ${JSON.stringify(layout1440)}`);
+    assert.ok(Math.abs(layout1440.panelWidth - layout1440.availableWidth) <= 2, `automation should use the same available width as chat: ${JSON.stringify(layout1440)}`);
     assert.ok(Math.abs(layout1440.leftWidth - layout1440.rightWidth) <= 2, `desktop automation columns should be equal width: ${JSON.stringify(layout1440)}`);
     assert.ok(Math.abs(layout1440.leftTop - layout1440.rightTop) <= 1 && layout1440.rightLeft > layout1440.leftRight, "1440px automation layout must use two columns");
 
@@ -7927,7 +7951,6 @@ async function run() {
     const saveTargetTitle = await saveTarget.locator("strong").textContent();
     const selectedProductLoads = Promise.all([
       page.waitForResponse((response) => response.url().endsWith(`/api/bot/ai/products/${saveTargetId}/knowledge`) && response.request().method() === 'GET'),
-      page.waitForResponse((response) => response.url().endsWith(`/api/bot/ai/products/${saveTargetId}/versions`) && response.request().method() === 'GET'),
     ]);
     void selectedProductLoads.catch(() => undefined);
     page.once("dialog", (dialog) => dialog.accept());

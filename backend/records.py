@@ -2191,6 +2191,10 @@ _ORDER_REASONS = {
     "order_item_mismatch": "商品核对不一致", "order_buyer_mismatch": "买家核对不一致",
     "seller_identity_mismatch": "卖家核对不一致", "unsupported_quantity": "数量不符合自动处理条件",
     "unsupported_item": "商品未配置自动处理", "pan_resource_unavailable": "网盘资料不可用",
+    "sku_unmatched": "未匹配到唯一规格，请核对商品和发货规则",
+    "delivery_route_changed": "该订单的规格或发货设置已变化，请人工核对",
+    "remote_delivery_unavailable": "图片或接口交付结果未确认，请先核对供应方记录",
+    "material_payload_changed": "发货文字已更新，请核对后处理",
     "material_payload_unavailable": "发货资料不可用", "cancelled_after_send_attempt": "发送尝试后中断，需人工核对",
     "cancelled_during_send": "发送中断，需人工核对", "interrupted_send": "发送进程中断，需人工核对",
     "order_detail_invalid": "平台订单信息暂不可用", "untrusted_order": "订单未通过可信核验",
@@ -2384,8 +2388,8 @@ def _order_payload(row, product_map, chat_ids):
         "reason_code": reason, "reason_label": _ORDER_REASONS.get(reason, labels.get(reason, "")),
         "platform_status": platform_status if platform_status in {"2", "shipped"} else "",
         "platform_status_label": platform_label,
-        "delivery_type": row["delivery_type"] if row["delivery_type"] in {"redeem", "pan", "material"} else "",
-        "delivery_type_label": {"redeem": "卡密", "pan": "网盘资料", "material": "文本资料"}.get(row["delivery_type"], "未获取"),
+        "delivery_type": row["delivery_type"] if row["delivery_type"] in {"redeem", "pan", "material", "image", "api"} else "",
+        "delivery_type_label": {"redeem": "卡密", "pan": "网盘资料", "material": "文本资料", "image": "图片", "api": "接口"}.get(row["delivery_type"], "未获取"),
         "review_status": row["review_status"], "review_resolution_label": resolution_label,
     }
     for field in ("created_at", "updated_at", "verified_at", "delivered_at", "platform_shipped_at"):

@@ -1,0 +1,43 @@
+.buyer-notes {
+  display: flex; align-items: center; justify-content: end; gap: 8px; min-width: 0;
+}
+.buyer-notes .buyer-notes-summary {
+  min-width: 0; justify-content: flex-start; padding: 0 6px;
+  color: var(--ink-soft); background: transparent; border-color: transparent; box-shadow: none; overflow: hidden;
+}
+.buyer-notes .buyer-notes-summary:hover { background: var(--surface-soft); }
+.buyer-notes .buyer-notes-summary > span:first-child { flex-shrink: 0; }
+.buyer-notes .buyer-notes-text:empty { display: none; }
+.buyer-notes > .button:not(.buyer-notes-summary) { flex-shrink: 0; }
+.buyer-notes > .button { white-space: nowrap; }
+.buyer-notes-tags { display: flex; gap: 4px; max-width: 45%; min-width: 0; overflow: hidden; }
+.buyer-notes-tags:empty { display: none; }
+.buyer-notes-tags .badge { display: block; overflow: hidden; text-overflow: ellipsis; }
+.buyer-notes-text { overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-weight: 500; }
+@media (max-width: 1020px) {
+  #buyerNotes .buyer-notes-text, #buyerNotes .buyer-notes-tags { display: none; }
+  #buyerNotes .buyer-notes { gap: 2px; }
+  #buyerNotes .buyer-notes > .button { padding: 0 5px; min-height: 32px; }
+}
+.buyer-notes-dialog {
+  width: min(480px, 94vw); max-height: 90dvh; margin: auto; padding: 0;
+  color: var(--ink); background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-md);
+}
+.buyer-notes-dialog::backdrop { background: rgb(16 24 40 / 35%); }
+.buyer-notes-form, .buyer-notes-body { display: grid; gap: 12px; min-width: 0; }
+.buyer-notes-form { padding: 18px; font-size: 13px; }
+.buyer-notes-form :is(h3, p) { margin: 0; }
+.buyer-notes-form p, .buyer-notes-status { color: var(--ink-soft); line-height: 1.6; font-size: 12px; }
+.buyer-notes-status:empty { display: none; }
+.buyer-notes-body > label { display: grid; gap: 5px; }
+.buyer-notes-messages { display: grid; max-height: 45dvh; overflow-y: auto; overscroll-behavior: contain; }
+.buyer-notes-messages label {
+  display: grid; grid-template-columns: 16px auto 1fr; align-items: start; gap: 8px;
+  padding: 9px 4px; border-bottom: 1px solid var(--line); cursor: pointer;
+  overflow-wrap: anywhere; white-space: pre-wrap; line-height: 1.6;
+}
+.buyer-notes-messages label:has(:checked) { background: var(--yellow-light); }
+.buyer-notes-messages input[type="checkbox"] { width: 16px; min-height: 0; height: 16px; padding: 0; margin: 2px 0; }
+.buyer-notes-messages span:first-of-type { color: var(--ink-soft); }
+.buyer-notes-footer { display: flex; justify-content: flex-end; gap: 8px; }

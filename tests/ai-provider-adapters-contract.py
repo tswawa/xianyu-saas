@@ -136,7 +136,20 @@ def assert_adapter_shapes() -> None:
             assert error.code == "address_unsafe"
 
     for provider, response in (
+        ("openai_chat_completions", {"choices": [{"finish_reason": "length", "message": {"content": ""}}]}),
+        ("openai_chat_completions", {"choices": [{"finish_reason": "length", "message": {"content": "partial"}}]}),
+        ("openai_responses", {"choices": [{"finish_reason": "length", "message": {"content": "partial"}}]}),
+        ("openai_responses", {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output_text": "partial"}),
+    ):
+        try:
+            parse_response(provider, response)
+            raise AssertionError("truncated text must never be normalized as complete")
+        except ProviderAdapterError as error:
+            assert error.code == "output_truncated"
+
+    for provider, response in (
         ("openai_chat_completions", {"choices": []}),
+        ("openai_chat_completions", {"choices": [{"finish_reason": "content_filter", "message": {"content": "partial"}}]}),
         ("openai_responses", {"output": []}),
         ("anthropic_messages", {"content": []}),
         ("google_gemini", {"candidates": []}),

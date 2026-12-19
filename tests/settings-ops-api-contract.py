@@ -577,8 +577,18 @@ def session_input_contract(f):
 
 def main():
     with ExitStack() as guard:
+        original_connect = socket.socket.connect
+
+        def guarded_connect(sock, address):
+            # Windows asyncio constructs its own loopback socket pair for wakeups.
+            if (os.name == 'nt' and sys._getframe(1).f_code is socket._fallback_socketpair.__code__
+                    and isinstance(address, tuple) and address[0] in {'127.0.0.1', '::1'}):
+                return original_connect(sock, address)
+            no_network()
+
+        guard.enter_context(patch.object(socket.socket, 'connect', guarded_connect))
         for target, attribute in ((socket, "create_connection"), (socket, "getaddrinfo"),
-                                  (socket.socket, "connect"), (socket.socket, "connect_ex")):
+                                  (socket.socket, "connect_ex")):
             guard.enter_context(patch.object(target, attribute, no_network))
         import app
         fixture = None

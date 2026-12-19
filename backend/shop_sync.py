@@ -1,4 +1,4 @@
-"""Low-frequency, read-only Xianyu account and product synchronization."""
+"""Low-frequency Xianyu shop synchronization and fixed seller product operations."""
 
 from __future__ import annotations
 
@@ -732,10 +732,16 @@ def _classify_response(raw) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _request(cookie_header: str, cookies: dict[str, str], api: str, data: dict, spm_cnt: str) -> dict:
+class _NoSellerRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _request(cookie_header: str, cookies: dict[str, str], api: str, data: dict, spm_cnt: str, *, seller=False, pc_edit=False) -> dict:
     global _last_request_at
     check_sync_circuit()
 
+    version = '2.0' if api == 'mtop.taobao.idle.kgraph.property.recommend' else '1.0'
     data_value = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
     timestamp = str(int(time.time() * 1000))
     token = cookies["_m_h5_tk"].split("_", 1)[0]
@@ -746,7 +752,7 @@ def _request(cookie_header: str, cookies: dict[str, str], api: str, data: dict, 
             "appKey": APP_KEY,
             "t": timestamp,
             "sign": signature,
-            "v": "1.0",
+            "v": version,
             "type": "originaljson",
             "accountSite": "xianyu",
             "dataType": "json",
@@ -756,7 +762,7 @@ def _request(cookie_header: str, cookies: dict[str, str], api: str, data: dict, 
             "spm_cnt": spm_cnt,
         }
     )
-    endpoint = f"{MTOP_HOST}/h5/{api}/1.0/?{params}"
+    endpoint = f"{MTOP_HOST}/h5/{api}/{version}/?{params}"
     body = urllib.parse.urlencode({"data": data_value}).encode("utf-8")
     headers = browser_headers()
     headers.update(
@@ -766,6 +772,10 @@ def _request(cookie_header: str, cookies: dict[str, str], api: str, data: dict, 
             "Cookie": cookie_header,
         }
     )
+    if seller:
+        headers.update(Origin="https://seller.goofish.com", Referer="https://seller.goofish.com/")
+        if data.get('bizType') == 'commonPro':
+            headers['idle_site_biz_code'] = 'COMMONPRO'
     request = urllib.request.Request(
         endpoint,
         data=body,
@@ -778,7 +788,9 @@ def _request(cookie_header: str, cookies: dict[str, str], api: str, data: dict, 
             remaining = REQUEST_INTERVAL - (time.monotonic() - _last_request_at)
             if remaining > 0:
                 time.sleep(remaining)
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+            open_request = (urllib.request.build_opener(_NoSellerRedirect()).open
+                            if seller or pc_edit else urllib.request.urlopen)
+            with open_request(request, timeout=REQUEST_TIMEOUT) as response:
                 raw_body = response.read(MAX_RESPONSE_BYTES + 1)
             _last_request_at = time.monotonic()
         if len(raw_body) > MAX_RESPONSE_BYTES:

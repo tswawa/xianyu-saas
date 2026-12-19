@@ -1,11 +1,11 @@
 {
-  "version": "0.5.1",
+  "version": "0.5.2",
   "product_name": "闲鱼多店铺助手",
   "highlights": [
-    {"icon": "play", "title": "修复 Windows Worker 启动报错", "description": "修复 auth_state 目录 fsync 在 Windows 触发 PermissionError 导致店铺无法启动的问题。"},
-    {"icon": "layers", "title": "修复 Windows 监听偶发失效", "description": "加固心跳超时、半开连接强断、Token 刷新异常恢复与注册拒绝重连，并重试 Windows 文件替换竞争。"},
-    {"icon": "database", "title": "修复资料商品与本地运行细节", "description": "修复 Windows 资料类商品 0600 权限误判、单文件版进程采样识别及 SQLite 句柄释放问题。"},
-    {"icon": "layers", "title": "修复异常弹窗阻塞假在线", "description": "子进程未捕获异常改为记录日志并干净退出，不再弹出阻塞式脚本错误窗口。"}
+    {"icon": "package-check", "title": "订单、评价和退款集中管理", "description": "在订单管理中同步交易记录，按需开启每 15 分钟自动同步。自动评价默认关闭。"},
+    {"icon": "message-square-text", "title": "从聊天中整理商品知识", "description": "勾选你介绍商品的聊天记录，AI 会帮你整理要点。确认保存后，客服就能用这些要点回答买家。"},
+    {"icon": "box", "title": "商品操作更直观", "description": "在商品列表里预览改价和上下架。提交前再次核对店铺、权限和商品资料。"},
+    {"icon": "bell", "title": "查看经营数据，及时接收提醒", "description": "在店铺概览查看成交和退款统计。可用 QQ 机器人或企业微信接收新订单、发货异常等提醒。"}
   ],
   "community": {
     "group_name": "电子商务交流群",

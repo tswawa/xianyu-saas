@@ -70,6 +70,41 @@ class CardPoolFulfillmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order.resources, ())
         self.assertEqual(self.agent.delivery_store.inventory_counts()["redeem"], {"available": 2})
 
+    async def test_material_change_while_queued_blocks_send_and_platform_mark(self):
+        acknowledge = self.agent.send_text_reliably.side_effect
+
+        async def change_before_send(*args, **kwargs):
+            self.config["types"][2]["payload"] = "REPLACEMENT"
+            fixtures.write_json(self.directory / "products_config.json", self.config)
+            await acknowledge(*args, **kwargs)
+
+        self.agent.send_text_reliably.side_effect = change_before_send
+        result, order = await self.fulfill(1, "1003")
+        self.assertEqual((result, order.reason), ("manual_review", "material_payload_changed"))
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.api.consign_calls, 0)
+
+    async def test_material_rejection_keeps_working_socket_connected(self):
+        original = self.api.get_order_detail
+
+        def changed(order_id):
+            result = original(order_id)
+            self.config["types"][2]["payload"] = "CHANGED-DURING-CHECK"
+            fixtures.write_json(self.directory / "products_config.json", self.config)
+            return result
+
+        self.api.get_order_detail = changed
+        self.agent.send_text_reliably = XianyuLive.send_text_reliably.__get__(self.agent)
+        self.agent.ws = AsyncMock()
+        self.agent.connection_ready.set()
+        self.agent.send_msg = AsyncMock()
+        result, order = await asyncio.wait_for(self.fulfill(1, "1003"), timeout=5)
+        self.assertEqual((result, order.reason), ("manual_review", "material_payload_changed"))
+        self.agent.ws.close.assert_not_awaited()
+        self.agent.send_msg.assert_not_awaited()
+        self.assertTrue(self.agent.connection_ready.is_set())
+        self.assertEqual(self.api.consign_calls, 0)
+
     async def test_short_pool_never_borrows_stock_or_sends_partial_quantity(self):
         result, order = await self.fulfill(1, "1001", quantity=2)
         self.assertEqual((result, order.reason), ("manual_review", "inventory_empty"))
