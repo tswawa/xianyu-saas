@@ -34,9 +34,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: deploy/windows/requirements.lock.txt
+          cache-dependency-path: deploy/windows/requirements-pinned.txt
       - name: Install locked Windows dependencies
-        run: python -m pip install --require-hashes -r deploy/windows/requirements.lock.txt
+        run: python -m pip install --require-hashes -r deploy/windows/requirements-pinned.txt
       - name: Verify native Windows contracts
         run: |
           python -B tests/windows-runtime-contract.py

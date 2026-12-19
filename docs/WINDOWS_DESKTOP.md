@@ -34,7 +34,7 @@ Windows 本机版与云端使用独立会话。本机首次接入店铺需要扫
 
 ```powershell
 py -3.12 -m venv .venv-windows
-.\.venv-windows\Scripts\python.exe -m pip install --require-hashes -r deploy\windows\requirements.lock.txt
+.\.venv-windows\Scripts\python.exe -m pip install --require-hashes -r deploy\windows\requirements-pinned.txt
 .\.venv-windows\Scripts\python.exe scripts\build-windows.py --output dist\windows
 ```
 

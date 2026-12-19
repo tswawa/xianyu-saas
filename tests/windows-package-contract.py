@@ -30,7 +30,7 @@ class WindowsPackageContracts(unittest.TestCase):
         self.record = {'version': self.version, 'commit': self.commit, 'dirty': False, 'platform': 'windows-x86_64',
             'sha256': hashlib.sha256(self.exe).hexdigest(), 'size':len(self.exe), 'build_time':'2026-11-30T00:00:00+00:00',
             'dependency_lock_sha256':hashlib.sha256(lock).hexdigest(),'authenticode_signed':False}
-        self.files = {'deploy/windows/requirements.lock.txt':(lock,False),
+        self.files = {'deploy/windows/requirements-pinned.txt':(lock,False),
             'deploy/windows/Start-XianyuSaaS.cmd':(b'@echo off\r\nset "DEST=%LOCALAPPDATA%\\Programs\\XianyuSaaS"\r\n',False),
             'docs/WINDOWS_DESKTOP.md':(b'Windows fixture only',False),'LICENSE':(b'GPL fixture only',False)}
         self.save()
@@ -87,7 +87,7 @@ class WindowsPackageContracts(unittest.TestCase):
         selected = api['names'](self.version)
         package.create_archive(self.root,directory/selected[0],self.version,self.commit,self.files,1795957894)
         source = {name:(b'fixture source',False) for name in ('deploy/windows/desktop.py','backend/windows_runtime.py',
-            'scripts/build-windows.py','deploy/windows/requirements.lock.txt')}
+            'scripts/build-windows.py','deploy/windows/requirements-pinned.txt')}
         source['backend/build-info.json'] = (json.dumps({'version':self.version,'commit':self.commit,'dirty':False}).encode(),False)
         api['builder'].write_source_zip(directory/selected[1],source,self.version,1795957894)
         key = Ed25519PrivateKey.generate()

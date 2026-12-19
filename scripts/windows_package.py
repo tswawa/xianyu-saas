@@ -57,7 +57,7 @@ def create_archive(directory, destination, version, commit, files, epoch, secret
     if (not executable_valid(raw) or record.get('version') != version or record.get('commit') != commit
             or record.get('dirty') is not False or record.get('platform') != 'windows-x86_64'
             or record.get('sha256') != hashlib.sha256(raw).hexdigest() or record.get('size') != len(raw)
-            or record.get('dependency_lock_sha256') != hashlib.sha256(files['deploy/windows/requirements.lock.txt'][0]).hexdigest()):
+            or record.get('dependency_lock_sha256') != hashlib.sha256(files['deploy/windows/requirements-pinned.txt'][0]).hexdigest()):
         raise ValueError('windows_build_metadata_invalid')
     if any(marker in raw for marker in secret_markers):
         raise ValueError('windows_private_content_rejected')

@@ -23,7 +23,6 @@ spec = importlib.util.spec_from_file_location('_windows_release_builder', ROOT /
 builder = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = builder
 spec.loader.exec_module(builder)
-builder.PUBLIC_RUNTIME_LOCKS |= {'deploy/windows/requirements.lock.txt'}
 
 
 def names(version):
@@ -48,7 +47,7 @@ def verify(directory, version, commit, public_raw):
     with zipfile.ZipFile(directory / expected[1]) as archive:
         prefix = f'xianyu-saas-{version}/'
         source = {entry.filename.removeprefix(prefix) for entry in archive.infolist()}
-        if not {'deploy/windows/desktop.py','backend/windows_runtime.py','scripts/build-windows.py','deploy/windows/requirements.lock.txt'} <= source:
+        if not {'deploy/windows/desktop.py','backend/windows_runtime.py','scripts/build-windows.py','deploy/windows/requirements-pinned.txt'} <= source:
             raise ValueError('windows_source_incomplete')
         for entry in archive.infolist():
             if not entry.filename.startswith(prefix) or entry.is_dir() or entry.file_size > 32*1024*1024:

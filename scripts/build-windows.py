@@ -27,7 +27,7 @@ def main():
     stage.mkdir(exist_ok=True)
     version = json.loads((ROOT / 'package.json').read_text(encoding='utf-8'))['version']
     from packaging.requirements import Requirement
-    lock = ROOT / 'deploy/windows/requirements.lock.txt'
+    lock = ROOT / 'deploy/windows/requirements-pinned.txt'
     for line in lock.read_text(encoding='utf-8').splitlines():
         if not line or line.startswith((' ', '#')):
             continue
