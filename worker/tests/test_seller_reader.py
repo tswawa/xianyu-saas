@@ -33,14 +33,14 @@ class SellerReaderTest(unittest.TestCase):
 
     def test_orders_preserve_amount_identity_pagination_and_china_time(self):
         self.page({
-            "commonData": {"orderId": 9223372036854775888, "itemId": "5", "orderStatus": "交易成功",
+            "commonData": {"orderId": 9900000000000000001, "itemId": "5", "orderStatus": "交易成功",
                            "inRefund": "false", "createTime": "2024-01-01 08:00:00", "endTime": 1704067210123},
             "itemInfoVO": {"title": "一份样品", "itemId": 5},
             "priceVO": {"totalPrice": "12.30", "buyNum": 3},
             "buyerInfoVO": {"buyerId": 12, "userNick": "private"},
         }, more="true", total="123")
         self.assertEqual(read_orders(self.api, 2, 20), {
-            "items": [{"order_id": "9223372036854775888", "item_id": "5", "buyer_id": "12",
+            "items": [{"order_id": "9900000000000000001", "item_id": "5", "buyer_id": "12",
                        "title": "一份样品", "state": "completed", "amount": "12.30", "quantity": 3,
                        "created_at": 1704067200, "completed_at": 1704067210, "refund": "none"}],
             "next_page": True, "total_count": 123,
@@ -93,7 +93,8 @@ class SellerReaderTest(unittest.TestCase):
         result = read_ratings(self.api, 3, 20)
         self.assertEqual(result["items"], [{"order_id": "17", "item_id": "10", "buyer_id": "31",
                                             "title": "Test", "completed_at": 1704067200, "state": "completed",
-                                            "refund": "none", "seller_rating": "rated", "buyer_rated": True}])
+                                            "refund": "none", "seller_rating": "rated", "buyer_rated": True,
+                                            "level_selectable": False}])
         self.assertEqual(self.payload("mtop.taobao.idle.merchant.rate.list"), {
             "queryType": "ORDER", "rateSearchParam": {"queryCode": "ALL"}, "pageNumber": 3, "rowsPerPage": 20,
         })
@@ -130,8 +131,39 @@ class SellerReaderTest(unittest.TestCase):
                 if data["orderStatus"] == 4:
                     self.assertEqual(row["state"], "unknown")
 
+    def test_web_rate_action_disablement_and_level_availability(self):
+        for action, status, expected in [
+            ({'tradeAction':'RATE','buttonDisable':False},5,'eligible'),
+            ({'tradeAction':'RATE','name':'评价','buttonDisable':'false'},'5','eligible'),
+            ({'tradeAction':'RATE','name':'去评价','buttonDisable':True},5,'ineligible'),
+            ({'tradeAction':'RATE','name':'去评价','buttonDisable':'true'},5,'ineligible'),
+            ({'tradeAction':'RATE','name':'去评价','buttonDisable':False},4,'ineligible'),
+            ({'tradeAction':'VIEW_RATE','name':'去评价'},5,'unknown'),
+            ({'tradeAction':'OTHER','name':'去评价'},5,'unknown'),
+        ]:
+            common = {'orderId':'123','orderStatus':'交易成功','inRefund':False,'sellerRateStatus':status}
+            self.page({'commonData':common,'rightVO':{'btnList':[action]}})
+            row = read_orders(self.api,1,20)['items'][0]
+            self.assertEqual(row['order_permission'], expected)
+        self.page({'commonData':common})
+        self.assertNotIn('order_permission', read_orders(self.api,1,20)['items'][0])
+
+    def test_preflight_blocks_unknown_or_conflicting_grade_mode(self):
+        for order_mode, rating_mode in [(None,None), ('5','4'), (4,5), (4,4)]:
+            common = {'orderId':'123','orderStatus':'交易成功','inRefund':False}
+            sold, rated = common.copy(), common.copy()
+            if order_mode is not None:
+                sold['sellerRateStatus'] = order_mode
+            if rating_mode is not None:
+                rated['sellerRateStatus'] = rating_mode
+            self.page({'commonData':sold,'rightVO':{'btnList':[{'tradeAction':'RATE'}]}})
+            order = self.post.return_value
+            self.page({'merchantCommonData':rated,'rateItemVOList':[]})
+            self.post.side_effect = [order,self.post.return_value]
+            self.assertFalse(read_rating_target(self.api, '123')['level_selectable'])
+
     def test_rating_target_matches_second_page_and_exact_filtered_order(self):
-        sold = {"orderId": 8, "itemId": 95, "orderStatus": "交易成功", "inRefund": False}
+        sold = {"orderId": 8, "itemId": 95, "orderStatus": "交易成功", "inRefund": False, "sellerRateStatus": "5"}
         self.page({"commonData": sold, "buyerInfoVO": {"buyerId": "11"}})
         order = self.post.return_value
         self.page({"merchantCommonData": {"orderId": "88"}}, more="true", total="21")
@@ -143,13 +175,13 @@ class SellerReaderTest(unittest.TestCase):
         target = read_rating_target(self.api, "8")
         self.assertEqual(target, {"order_id": "8", "item_id": "95", "buyer_id": "11", "state": "completed",
                                   "refund": "none", "seller_rating": "eligible", "buyer_rated": True,
-                                  "completed_at": 1704067200})
+                                  "completed_at": 1704067200, "level_selectable": True})
         calls = [json.loads(call.kwargs["data"]["data"]) for call in self.post.call_args_list]
         self.assertEqual((calls[0]["queryCode"], calls[0]["orderIds"]), ("TRADE_SUCCESS", "8"))
         self.assertEqual([payload["pageNumber"] for payload in calls[1:]], [1, 2])
 
     def test_order_button_can_supply_missing_permission_but_cannot_override_negative(self):
-        common = {'orderId': 8, 'itemId': 95, 'orderStatus': '交易成功', 'inRefund': False}
+        common = {'orderId': 8, 'itemId': 95, 'orderStatus': '交易成功', 'inRefund': False, 'sellerRateStatus':5}
         self.page({'commonData':common, 'rightVO':{'btnList':[{'name':'去评价'}]}})
         sold = self.post.return_value
         self.page({'merchantCommonData':common,'rateItemVOList':[]})
@@ -160,7 +192,7 @@ class SellerReaderTest(unittest.TestCase):
         self.assertEqual(read_rating_target(self.api, 8)['seller_rating'], 'ineligible')
 
     def test_buyer_first_requires_both_seller_permission_and_real_buyer_entry(self):
-        common = {'orderId': 8, 'orderStatus': '交易成功', 'inRefund': False}
+        common = {'orderId': 8, 'orderStatus': '交易成功', 'inRefund': False, 'sellerRateStatus':5}
         self.page({'commonData':common, 'rightVO':{'btnList':[{'name':'去评价'}]}})
         sold = self.post.return_value
         self.page({'merchantCommonData':common,'rateItemVOList':[{'seller':False,'rate':1}]})
@@ -227,7 +259,8 @@ class SellerReaderTest(unittest.TestCase):
     def test_submit_levels_and_real_boolean_anonymity(self):
         for level, number, anonymous in [("positive", 1, True), ("neutral", -1, False), ("negative", 0, True)]:
             self.respond({"module": {"success": "true", "successOrderIds": [123], "failOrderInfos": []}})
-            self.assertEqual(submit_rating(self.api, "123", level, "测试!", anonymous), "confirmed")
+            self.assertEqual(submit_rating(self.api, "123", level, "测试!", anonymous).status, "confirmed")
+            self.assertNotIn('valueType', self.post.call_args.kwargs['params'])
             self.assertEqual(self.payload("mtop.taobao.idle.merchant.rate.create"), {
                 "rate": number, "anonymous": anonymous, "feedback": "测试!", "imageUrls": [], "tradeIdList": ["123"],
             })
@@ -245,13 +278,28 @@ class SellerReaderTest(unittest.TestCase):
         ]:
             self.post.reset_mock()
             self.respond({"module": {"success": success, "successOrderIds": ids, "failOrderInfos": failures}})
-            self.assertEqual(submit_rating(self.api, 65, "positive", "ok", False), verdict)
+            self.assertEqual(submit_rating(self.api, 65, "positive", "ok", False).status, verdict)
             self.post.assert_called_once()
+
+    def test_per_order_errors_never_store_the_raw_platform_message(self):
+        oid = '7000000000000000002'
+        for msg, expected in [('已超过评价期限','rating_expired'), ('不能重复评价','already_rated'),
+                              ('评价内容长度不符合要求','feedback_length'),('评价内容含敏感词','feedback_invalid'),
+                              ('操作频繁，请稍后再试','rating_limited'), ('当前订单不可评价','rating_not_allowed'),
+                              ('错误：未知','platform_rejected')]:
+            failure = {'orderId':oid, 'errorMsg':msg+' PRIVATE_1234'}
+            self.respond({'module':{'success':True, 'successOrderIds':[], 'failOrderInfos':[failure]}})
+            result = submit_rating(self.api,oid,'positive','仅测试',False)
+            self.assertEqual((result.status,result.reason), ('rejected',expected))
+            self.assertNotIn('PRIVATE', str(result))
+        self.respond({'module':{'success':True,'successOrderIds':[],
+                     'failOrderInfos':[{'orderId':'1','errorMsg':'已超过评价期限'}]}})
+        self.assertEqual(submit_rating(self.api,oid,'positive','仅测试',False).status,'unknown')
 
     def test_submit_invalid_inputs_fail_before_post(self):
         for args in [(1, "other", "fine", False), (True, "positive", "fine", True),
                      (1, "neutral", "blank", "false"), (1, "neutral", "  ", False),
-                     (1, "negative", "x" * 501, False)]:
+                     (1, "negative", "x" * 201, False), (1, 'positive', '😀'*101, False)]:
             with self.assertRaises(ValueError):
                 submit_rating(self.api, *args)
         self.post.assert_not_called()

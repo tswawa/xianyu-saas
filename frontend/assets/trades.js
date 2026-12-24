@@ -9,7 +9,7 @@
     active: '退款中', refunded: '已退款', withdrawn: '已撤销',
     never: '未同步', ok: '已同步', queued: '等待同步', partial: '同步中', stale: '需更新',
     unavailable: '读取失败', unsupported: '暂不支持', forbidden: '无权限',
-    confirmed: '评价已确认', pending: '排队中', skipped: '资格已变，请核对', rejected: '提交未通过',
+    confirmed: '评价已确认', pending: '排队中', skipped: '未提交', rejected: '上次评价未通过',
     positive: '好评', neutral: '中评', negative: '差评',
   };
   const filters = {
@@ -30,6 +30,15 @@
   const button = (key, label, primary = false) => `<button type="button" data-trade="${key}" class="button button-compact button-${primary ? 'primary' : 'secondary'}">${label}</button>`;
   const pending = source => source?.requested > 0 || ['partial','queued'].includes(source?.status);
   const levels = ['positive','neutral','negative'];
+  const refusals = {
+    rating_expired: '已超过闲鱼评价期限',
+    already_rated: '闲鱼提示已评价，不能重复提交',
+    feedback_length: '评价字数不符合闲鱼要求，请修改内容',
+    feedback_invalid: '评价内容未通过闲鱼审核，请修改内容',
+    rating_limited: '闲鱼暂时限制提交，请稍后核对',
+    rating_not_allowed: '闲鱼暂不允许评价这笔订单',
+    platform_rejected: '闲鱼未接受本次评价，具体原因未能识别',
+  };
   const options = (keys, value) => keys.map(k => `<option value="${k}"${k === value ? ' selected' : ''}>${text(k)}</option>`).join('');
   const field = (label, body) => `<label class="field-group"><span>${label}</span>${body}</label>`;
   const status = (value, fallback = '—') => value == null ? fallback : escape(value);
@@ -41,6 +50,7 @@
 
   function mount(root, env, initial) {
     let closed = false, reader, timer, fastPolls = 0, updatingSync = false;
+    let refreshPending = false, dialogBusy = false, draftRevision = null, rowSnapshot;
     let page = 1, filter = 'all', total = 0, items = [], prefs = {}, templates = [], dialog;
     const view = initial || 'orders';
     const current = () => !closed && env.valid();
@@ -66,13 +76,13 @@
         </div>
       </form>
       <div class="trade-sync-bar orders-total">
-        <div class="trade-interval">
-          <label class="trade-auto orders-field-label">
-            <span class="toggle"><input type="checkbox" role="switch" name="auto_sync" data-trade="auto-sync" disabled><span class="toggle-visual"></span></span>
-            自动同步
+        <form class="trade-interval" title="全店共用，5–1440 分钟">
+          <label class="trade-auto orders-field-label">本店自动同步 · 每
+            <input class="orders-input" type="number" name="interval_minutes" data-trade="interval" aria-label="本店自动同步时间（分钟）" required min="5" max="1440" step="1" value="5" disabled>
+            分钟
           </label>
-          <span>店铺运行时每 15 分钟</span>
-        </div>
+          <button type="submit" class="button button-compact button-secondary" data-trade="save-interval" disabled>保存</button>
+        </form>
         <span data-source role="status"></span>
         <div class="trade-actions">
           ${view === 'ratings' ? `<span class="trade-rating-setting">${button('settings','自动评价')}<span data-rating-state></span></span>` : ''}
@@ -94,7 +104,8 @@
     dialog = find('dialog');
     const form = find('.trade-form');
     const settings = find('[data-trade="settings"]');
-    const autoSync = find('[data-trade="auto-sync"]');
+    const interval = find('[data-trade="interval"]');
+    const saveInterval = find('[data-trade="save-interval"]');
     const sync = find('[data-trade="sync"]');
     const csv = find('[data-trade="export"]');
     const footer = find('.orders-pagination');
@@ -108,10 +119,25 @@
     };
     let search = new URLSearchParams();
     const params = (n, size = 20) => new URLSearchParams([...search, ['view',view],['state',filter],['page',n],['size',size]]);
-    const canRate = r => r.seller_rating === 'eligible' && r.state === 'completed' && r.refund === 'none'
+    function ratingState(r) {
+      if (r.task_status === 'rejected' && r.task_reason === 'rating_not_allowed' && r.seller_rating !== 'rated'
+          && !(r.rating_permission === 'eligible' && r.ratings_at > r.task_updated_at)) return 'ineligible';
+      return r.seller_rating;
+    }
+    const canRate = r => ratingState(r) === 'eligible' && r.state === 'completed' && r.refund === 'none'
+      && !['rating_expired','already_rated'].includes(r.task_reason)
       && r.buyer_id && r.item_id && (!r.task_status || (['skipped','rejected'].includes(r.task_status)
       && r.task_updated_at < Math.min(r.orders_at, r.ratings_at)));
+    function taskLabel(r) {
+      if (r.task_status === 'rejected' && r.task_reason === 'rating_not_allowed' && ratingState(r) === 'eligible') return text('rejected');
+      if (r.task_status === 'rejected') return escape(refusals[r.task_reason] || labels.rejected);
+      if (r.task_status === 'skipped' && r.task_reason === 'level_unavailable') return '闲鱼未开放等级选择，未提交';
+      return text(r.task_status);
+    }
     function renderRows(emptyText) {
+      const snapshot = JSON.stringify(items.length ? items : emptyText);
+      if (rowSnapshot === snapshot) return;
+      rowSnapshot = snapshot;
       const table = find('[data-body]');
       if (!items.length) {
         table.innerHTML = '<div class="empty-panel orders-empty-panel"><p></p></div>';
@@ -122,20 +148,34 @@
         <thead><tr><th>商品与订单号</th><th>金额 / 数量</th><th>交易状态</th><th>评价</th><th>售后</th><th class="col-time">下单时间</th><th>操作</th></tr></thead><tbody>` +
         items.map((r,i) => `<tr class="order-table-row"><td class="col-product"><div class="orders-product-info"><span class="orders-product-title">${escape(r.title || r.item_id || '商品名称未取得')}</span><span class="orders-id-sub">${escape(r.order_id)}</span></div></td>
         <td>${currency(r.amount)}<small>${status(r.quantity)} 件</small></td><td>${badge(r.state)}<small>${r.delivery?.platform_shipped_at ? '已标记发货' : r.delivery?.delivered_at ? '已发送 · 标记未确认' : ''}</small></td>
-        <td>${badge(r.seller_rating)}<small>${r.task_status ? text(r.task_status) : r.buyer_rated == null ? '' : r.buyer_rated ? '买家已评' : '买家未评'}</small></td>
+        <td>${badge(ratingState(r))}<small>${r.task_status ? taskLabel(r) : r.buyer_rated == null ? '' : r.buyer_rated ? '买家已评' : '买家未评'}</small></td>
         <td>${badge(r.refund)}<small>${r.refund_amount == null ? '' : currency(r.refund_amount)}</small></td><td class="col-time">${date(r.created_at)}</td>
         <td><div class="orders-table-actions">${button('detail-'+i, '详情')}${canRate(r) ? button('rate-'+i,'评价',true) : ''}</div></td></tr>`).join('') + '</tbody></table></div>';
     }
     function stopPolling() {
       clearTimeout(timer);
+      timer = null;
       reader?.abort();
+      reader = null;
     }
     function poll(delay) {
+      clearTimeout(timer);
       timer = setTimeout(() => load(true), delay);
+    }
+    function onTradesUpdated(event) {
+      if (!current() || !env.accountKey || event.detail?.accountKey !== env.accountKey || refreshPending) return;
+      refreshPending = true;
+      if (!reader && !dialog.open && !updatingSync) poll(150);
+    }
+    function updateInterval() {
+      if (draftRevision === null) interval.value = prefs.interval_minutes ?? interval.defaultValue;
+      interval.disabled = false;
+      saveInterval.disabled = draftRevision === null || !interval.validity.valid;
     }
     async function load(background = false) {
       if (!current() || dialog.open || updatingSync) return;
       stopPolling();
+      refreshPending = false;
       const controller = reader = new AbortController();
       root.querySelectorAll('[data-filter]').forEach(el => {
         const active = el.dataset.filter === filter;
@@ -157,8 +197,7 @@
         const filtered = filter !== 'all' || search.get('q') || search.has('start') || search.has('end');
         const empty = filtered ? '未找到符合条件的记录' : source.last_success ? '暂无记录' : '暂无已同步记录';
         msg(items.length ? notice : '');
-        autoSync.checked = prefs.auto_sync;
-        autoSync.disabled = false;
+        updateInterval();
         if (settings) {
           settings.disabled = false;
           const state = find('[data-rating-state]');
@@ -177,8 +216,8 @@
         renderRows(notice || empty);
         const active = result.running && (waiting || items.some(r => r.task_status === 'pending' && r.due_at <= Date.now()/1000));
         fastPolls = active ? fastPolls + 1 : 0;
-        // Poll local snapshots only. Slow down during long queues and between periodic runs.
-        if (active || prefs.auto_sync) poll(active && fastPolls <= 45 ? 4000 : 30000);
+        // Live invalidations handle idle views. Only poll briefly for local progress.
+        if (active && fastPolls <= 45) poll(fastPolls <= 10 ? 4000 : 30000);
       } catch (e) {
         if (!current() || controller.signal.aborted) return;
         msg(e.message || '读取失败，请稍后重试', true);
@@ -187,44 +226,54 @@
           return;
         }
         if (settings) settings.disabled = true;
-        autoSync.disabled = sync.disabled = csv.hidden = footer.hidden = true;
+        interval.disabled = saveInterval.disabled = sync.disabled = csv.hidden = footer.hidden = true;
+        rowSnapshot = null;
         find('[data-body]').replaceChildren();
+      } finally {
+        if (reader === controller) {
+          reader = null;
+          if (current() && refreshPending) poll(150);
+        }
       }
     }
-    async function updateSync(automatic) {
-      if (!current() || updatingSync) return;
-      if (automatic && prefs.mode !== 'off') {
-        autoSync.checked = prefs.auto_sync;
-        env.toast('请先在评价管理中关闭自动评价，再更改自动同步', 'error');
-        return;
-      }
+    async function updateSync(body) {
+      if (!current() || updatingSync || dialog.open) return;
       stopPolling();
-      updatingSync = autoSync.disabled = sync.disabled = true;
+      updatingSync = interval.disabled = saveInterval.disabled = sync.disabled = true;
       if (settings) settings.disabled = true;
       try {
-        if (automatic) {
-          const body = {auto_sync:autoSync.checked, revision:prefs.revision};
-          const saved = await env.api(base+'/auto-sync', {method:'PUT',body:JSON.stringify(body)});
+        if (body) {
+          const saved = await env.api(base+'/sync-interval', {method:'PUT',body:JSON.stringify(body)});
           if (!current()) return;
-          prefs = saved;
-          env.toast(saved.auto_sync ? '已开启自动同步' : '已关闭自动同步');
+          draftRevision = null;
+          env.toast(`本店每 ${saved.interval_minutes} 分钟自动同步`);
         } else {
           const data = await env.api(base+'/sync', {method:'POST'});
           if (current()) env.toast(pending(data.sources[view]) ? '已排队，后台将分批同步' : '请稍后再试，当前处于同步冷却期');
         }
       } catch (e) {
+        if (body && e.status === 409) draftRevision = null;
         if (current()) env.toast(e.message, 'error');
       } finally {
         updatingSync = false;
-        if (current()) {
-          autoSync.checked = prefs.auto_sync;
-          load();
-        }
+        if (current()) load();
       }
     }
-    autoSync.onchange = () => updateSync(true);
-    dialog.onclose = () => load();
+    interval.oninput = () => {
+      if (interval.valueAsNumber === prefs.interval_minutes) draftRevision = null;
+      else draftRevision ??= prefs.interval_revision;
+      updateInterval();
+    };
+    interval.form.onsubmit = event => {
+      event.preventDefault();
+      if (!saveInterval.disabled && interval.validity.valid) {
+        updateSync({interval_minutes:interval.valueAsNumber, interval_revision:draftRevision});
+      }
+    };
+    dialog.oncancel = event => { if (dialogBusy) event.preventDefault(); };
+    dialog.onclose = () => { if (refreshPending) load(); };
     function open(title, body, action) {
+      if (timer || reader) refreshPending = true;
       stopPolling();
       dialog.setAttribute('aria-label', title);
       dialog.innerHTML = `<form>
@@ -255,9 +304,10 @@
         fields.anonymous.checked = choice.anonymous;
       };
       async function change(deleting) {
+        if (!current() || dialogBusy) return;
         const name = deleting ? menu.value : window.prompt('给当前评价内容起个模板名（最多 40 字）')?.trim();
         if (!name || (deleting && !window.confirm(`删除「${name}」？已生效的自动评价设置保持不变。`))) return;
-        add.disabled = remove.disabled = true;
+        dialogBusy = add.disabled = remove.disabled = true;
         try {
           const result = deleting
             ? await env.api(base+'/templates?name='+encodeURIComponent(name), {method:'DELETE'})
@@ -267,7 +317,7 @@
           draw();
           env.toast(deleting ? '模板已删除' : '已保存为本店评价模板');
         } catch (error) { if (current()) env.toast(error.message,'error'); }
-        finally { add.disabled = false; remove.disabled = !menu.value; }
+        finally { dialogBusy = add.disabled = false; remove.disabled = !menu.value; }
       }
       add.onclick = () => change(false);
       remove.onclick = () => change(true);
@@ -291,10 +341,9 @@
           ${field('触发条件',`<select name="mode">${choices.map(([v,title])=>`<option value="${v}" ${prefs.mode===v?'selected':''}>${title}</option>`).join('')}</select>`)}
           ${field('成交后等待（分钟）',`<input type="number" name="delay" required min="0" max="10080" value="${Number(prefs.delay ?? 30)}">`)}
         </div>
-        <p class="field-hint">自动评价需要开启自动同步（店铺运行时每 15 分钟）。${prefs.auto_sync ? '当前已开启自动同步。' : '启用自动评价时将请你确认同时开启自动同步。'}</p>
         ${ratingFields(prefs)}
         <p class="field-hint">仅处理开启后成交、可评价且无售后冲突的订单。关闭后取消排队中的自动评价。</p>`, '保存设置');
-      const {revision, auto_sync} = prefs;
+      const {revision} = prefs;
       const form = dialog.querySelector('form');
       const f = form.elements;
       const updateRequired = () => {
@@ -304,33 +353,44 @@
       updateRequired();
       form.onsubmit = event => {
         event.preventDefault();
+        if (!current() || dialogBusy) return;
         const enabled = f.mode.value !== 'off';
-        const link = auto_sync ? '' : '本店将同时开启自动同步（店铺运行时每 15 分钟）。';
-        if (enabled && !window.confirm(link + '确认按当前设置向闲鱼发布真实评价？仅处理启用后成交且符合条件的订单。')) return;
-        save('/settings','PUT',{revision,mode:f.mode.value,auto_sync:auto_sync || enabled,delay:Number(f.delay.value),
+        if (enabled && !window.confirm('确认按当前设置向闲鱼发布真实评价？仅处理启用后成交且符合条件的订单。')) return;
+        save('/settings','PUT',{revision,mode:f.mode.value,confirmed:enabled,delay:Number(f.delay.value),
           text:f.text.value,level:f.level.value,anonymous:f.anonymous.checked});
       };
     }
     async function save(path,method,body) {
+      if (!current() || !dialog.open || dialogBusy) return;
       const submit = dialog.querySelector('[type=submit]');
-      submit.disabled = true;
+      dialogBusy = submit.disabled = true;
       try {
         await env.api(base+path,{method,body:JSON.stringify(body)});
         if (!current() || !dialog.contains(submit)) return;
+        refreshPending = true;
         dialog.close(); env.toast(path === '/settings' ? '设置已保存' : '已提交本店评价任务，等待核验');
       } catch(e) { if (current()) env.toast(e.message,'error'); }
-      finally { submit.disabled = false; }
+      finally { dialogBusy = submit.disabled = false; }
     }
     function showDetail(r) {
+      const origin = r.task_origin === 'manual' ? '手动评价' : r.task_origin === 'auto' ? '自动评价' : '评价任务';
+      const result = r.task_status === 'rejected' ? (refusals[r.task_reason] || '提交未通过，未记录具体原因')
+        : r.task_status === 'unknown' ? '结果未确认，不会自动重试'
+        : r.task_status === 'skipped' ? ({settings_changed:'设置已变更，未提交', check_failed:'核验失败，未提交',
+          level_unavailable:'闲鱼未开放等级选择，未提交',not_eligible:'未通过资格核验，未提交'}[r.task_reason] || '未提交')
+        : labels[r.task_status];
       const data = [['订单号',r.order_id],['商品 ID',r.item_id],['商品名称',r.title],['交易状态',labels[r.state]],
         ['下单',date(r.created_at)],['发送资料',date(r.delivery?.delivered_at)],['标记发货',date(r.delivery?.platform_shipped_at)],
-        ['成交',date(r.completed_at)],['评价资格',labels[r.seller_rating]],['评价任务',labels[r.task_status]],
+        ['成交',date(r.completed_at)],['平台评价状态',labels[ratingState(r)]],
+        ...(r.task_status ? [[origin,result],['任务更新时间',date(r.task_updated_at)]] : []),
         ['买家评价',r.buyer_rated == null ? '未取得' : r.buyer_rated ? '已评' : '未评'],['售后',labels[r.refund]],
         ['退款金额',r.refund_amount],['最近同步',date(r.observed_at)]];
       open('交易详情',`<dl>${data.map(([k,v])=>`<dt>${k}</dt><dd>${status(v)}</dd>`).join('')}</dl>`);
     }
     function showRating(r) {
-      open('评价买家',`<p>${escape(r.title)} · ${escape(r.order_id)}</p>${ratingFields(prefs)}
+      const lastFailure = r.task_status === 'rejected'
+        ? `<p class="field-hint">${taskLabel(r)}。请核对后再提交。</p>` : '';
+      open('评价买家',`<p>${escape(r.title)} · ${escape(r.order_id)}</p>${lastFailure}${ratingFields(prefs)}
        <label class="toggle-field"><input type="checkbox" required>已核对订单及评价内容，同意提交本条真实评价</label>`, '提交评价');
       dialog.querySelector('form').onsubmit = event => {
         event.preventDefault();
@@ -350,7 +410,7 @@
         for(const r of batch.items) {
           if (seen.has(r.order_id)) continue;
           seen.add(r.order_id);
-          rows.push(["'"+r.order_id,r.item_id ? "'"+r.item_id : '',r.title,r.amount,r.quantity,labels[r.state],labels[r.seller_rating],labels[r.refund],date(r.created_at),date(r.completed_at)]);
+          rows.push(["'"+r.order_id,r.item_id ? "'"+r.item_id : '',r.title,r.amount,r.quantity,labels[r.state],labels[ratingState(r)],labels[r.refund],date(r.created_at),date(r.completed_at)]);
         }
       }
       const blob = new Blob(['\uFEFF',rows.map(r=>r.map(csvField).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'});
@@ -365,7 +425,7 @@
       page=1;load();
     };
     root.onclick = async event => {
-      const el=event.target.closest('button'); if(!el || !current()) return;
+      const el=event.target.closest('button'); if(!el || !current() || dialogBusy || updatingSync) return;
       if(el.dataset.filter){filter=el.dataset.filter;page=1;load();return;}
       const key=el.dataset.trade; if(!key)return;
       if(key==='close') dialog.close();
@@ -374,7 +434,7 @@
       else if(key.startsWith('rate-'))showRating(items[Number(key.slice(5))]);
       else if(key==='reset'){form.reset();filter='all';form.requestSubmit();}
       else if(key==='prev'||key==='next'){page+=key==='next'?1:-1;load();}
-      else if(key==='sync')updateSync(false);
+      else if(key==='sync')updateSync();
       else if(key==='export') {
         el.disabled=true;
         try { await download(); }
@@ -382,8 +442,16 @@
         finally {el.disabled=false;}
       }
     };
+    window.addEventListener('shop-trades-updated', onTradesUpdated);
     load();
-    return () => {closed=true;stopPolling();dialog.close();root.onclick=null;root.replaceChildren();};
+    return () => {
+      closed = true;
+      window.removeEventListener('shop-trades-updated', onTradesUpdated);
+      stopPolling();
+      dialog.close();
+      root.onclick = null;
+      root.replaceChildren();
+    };
   }
 
   window.Trades = {mount};

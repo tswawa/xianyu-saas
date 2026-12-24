@@ -1591,7 +1591,11 @@ def _price_display(value):
 
 def products(user_id: int, limit: int = 500, account_key: str = DEFAULT_ACCOUNT_ID):
     """Return only the account-bound read-only shop snapshot."""
-    snapshot = load_verified_snapshot(user_id, account_key)
+    return snapshot_products(load_verified_snapshot(user_id, account_key), limit)
+
+
+def snapshot_products(snapshot, limit=500):
+    """Render cards from the same snapshot used for the response revision."""
     if snapshot is None:
         return []
     ordered = [item.copy() for item in snapshot.get("products", []) if isinstance(item, dict)]

@@ -313,7 +313,12 @@ def main() -> None:
     uploaded_media = image_upload.json()["media"]
     assert uploaded_media["type"] == "image" and uploaded_media["mime"] == "image/png"
     stored_image = root / uploaded_media["path"]
-    assert stored_image.is_file() and stored_image.stat().st_mode & 0o777 == 0o600
+    assert stored_image.is_file()
+    if os.name == 'nt':
+        from windows_runtime import private_file
+        assert private_file(stored_image)
+    else:
+        assert stored_image.stat().st_mode & 0o777 == 0o600
     image_reply = client.post(
         "/api/bot/messages/reply",
         json={"content": "", "chat_id": "chat-alpha", "media": [uploaded_media]},

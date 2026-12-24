@@ -399,6 +399,9 @@ class ChatContextManager:
             cursor.execute("ALTER TABLE messages ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'")
             logger.info("已为messages表添加media_json字段")
 
+        if 'platform_ref' not in columns:
+            cursor.execute('ALTER TABLE messages ADD COLUMN platform_ref TEXT')
+
         # 创建索引以加速查询
         cursor.execute('''
         CREATE INDEX IF NOT EXISTS idx_user_item ON messages (user_id, item_id)
@@ -1459,7 +1462,7 @@ class ChatContextManager:
 
     def add_message_by_chat(
         self, chat_id, user_id, item_id, role, content, source_id=None,
-        *, content_type="text", media=None,
+        *, content_type="text", media=None, platform_ref=None,
     ):
         """
         基于会话ID添加新消息到对话历史
@@ -1483,12 +1486,12 @@ class ChatContextManager:
             cursor.execute(
                 """
                 INSERT OR IGNORE INTO messages
-                    (user_id, item_id, role, content, timestamp, chat_id, source_id, content_type, media_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (user_id, item_id, role, content, timestamp, chat_id, source_id, content_type, media_json, platform_ref)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """
                 , (
                     user_id, item_id, role, content, self._now_iso(), chat_id, source_id,
-                    clean_type, encoded_media,
+                    clean_type, encoded_media, platform_ref,
                 )
             )
 
@@ -1517,6 +1520,96 @@ class ChatContextManager:
             return False
         finally:
             conn.close()
+
+    def inquiry_superseded(self, chat_id, source_id):
+        with closing(sqlite3.connect(self.db_path, timeout=1)) as conn:
+            return bool(conn.execute('''SELECT 1 FROM messages WHERE chat_id=?
+                AND role IN ('assistant','user','control') AND id >
+                (SELECT id FROM messages WHERE source_id=? AND chat_id=?) LIMIT 1''',
+                (chat_id, source_id, chat_id)).fetchone())
+
+    def inbox_watermark(self, chat_id, item_id, account_ref, peer):
+        """Reject conflicting local identities before reading any remote history."""
+        with closing(sqlite3.connect(self.db_path, timeout=1)) as conn:
+            scope = conn.execute('''SELECT item_id,account_ref,scope FROM customer_conversation_scope
+                WHERE chat_id=?''', (chat_id,)).fetchone()
+            if scope and (scope[0] != item_id or scope[1] != account_ref or scope[2] == 'foreign'):
+                return None
+            row = conn.execute('''SELECT item_id,timestamp FROM messages WHERE chat_id=?
+                ORDER BY id DESC LIMIT 1''', (chat_id,)).fetchone()
+            if row and row[0] and row[0] != item_id:
+                return None
+            if conn.execute("SELECT 1 FROM messages WHERE chat_id=? AND role='user' AND user_id<>? LIMIT 1",
+                            (chat_id, peer)).fetchone():
+                return None
+            stamp = round(datetime.fromisoformat(row[1]).timestamp() * 1000) if row else 0
+            return {'timestamp_ms': stamp, 'unknown': bool(row and (not scope or scope[2] == 'unknown'))}
+
+    def confirm_inbox_item(self, chat_id, item_id, account_ref, peer):
+        """Bind an item-less push only on a verified IM pair and seller identity."""
+        with closing(sqlite3.connect(self.db_path, timeout=1)) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if conn.execute('''SELECT 1 FROM customer_conversation_scope WHERE chat_id=?
+                    AND (item_id<>? OR account_ref<>? OR scope='foreign')''', (chat_id, item_id, account_ref)).fetchone():
+                return False
+            if conn.execute("SELECT 1 FROM messages WHERE chat_id=? AND role='user' AND user_id<>? LIMIT 1",
+                            (chat_id, peer)).fetchone():
+                return False
+            conn.execute("UPDATE messages SET item_id=? WHERE chat_id=? AND role='user' AND user_id=? AND item_id=''",
+                         (item_id, chat_id, peer))
+            conn.execute('''INSERT INTO customer_conversation_scope(chat_id,item_id,account_ref,scope,checked_at)
+                VALUES(?,?,?,'owned',?) ON CONFLICT(chat_id) DO UPDATE SET scope='owned',checked_at=excluded.checked_at''',
+                (chat_id, item_id, account_ref, self.now_fn()))
+            return True
+
+    def merge_inbox_history(self, chat_id, item_id, account_ref, peer, rows):
+        """Import a verified seller chat in chronological order, without sending or marking read."""
+        with closing(sqlite3.connect(self.db_path, timeout=1)) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            scope = conn.execute('''SELECT item_id,account_ref,scope FROM customer_conversation_scope
+                WHERE chat_id=?''', (chat_id,)).fetchone()
+            if scope and (scope[0] != item_id or scope[1] != account_ref or scope[2] == 'foreign'):
+                return 0
+            previous = conn.execute('''SELECT item_id,timestamp FROM messages WHERE chat_id=?
+                ORDER BY id DESC LIMIT 1''', (chat_id,)).fetchone()
+            if previous and previous[0] and previous[0] != item_id:
+                return 0
+            if conn.execute("SELECT 1 FROM messages WHERE chat_id=? AND role='user' AND user_id<>? LIMIT 1",
+                            (chat_id, peer)).fetchone():
+                return 0
+            cutoff = round(datetime.fromisoformat(previous[1]).timestamp() * 1000) if previous else 0
+            added = 0
+            for entry in sorted(rows, key=lambda r: r['timestamp_ms']):
+                if entry['timestamp_ms'] <= cutoff:
+                    continue
+                if entry['role'] not in ('user', 'assistant') or (entry['sender'] == peer) != (entry['role'] == 'user'):
+                    continue
+                source = self.inbox_reference(chat_id, account_ref, entry['mid'])
+                if conn.execute('SELECT 1 FROM messages WHERE chat_id=? AND platform_ref=? LIMIT 1',
+                                (chat_id, source)).fetchone():
+                    continue
+                added += conn.execute('''INSERT OR IGNORE INTO messages
+                    (user_id,item_id,role,content,timestamp,chat_id,source_id,content_type,media_json)
+                    VALUES(?,?,?,?,?,?,?,?,?)''', (entry['sender'], item_id, entry['role'], entry['text'],
+                    _format_local_timestamp(entry['timestamp_ms'] / 1000), chat_id, source,
+                    entry['content_type'], media_json(entry['media']))).rowcount
+            if added:
+                conn.execute('''INSERT INTO customer_conversation_scope(chat_id,item_id,account_ref,scope,checked_at)
+                    VALUES(?,?,?,'owned',?) ON CONFLICT(chat_id) DO UPDATE SET scope='owned',checked_at=excluded.checked_at''',
+                    (chat_id, item_id, account_ref, self.now_fn()))
+                conn.execute('''DELETE FROM messages WHERE chat_id=? AND role!='assistant_pending'
+                    AND id NOT IN (SELECT id FROM messages WHERE chat_id=? AND role!='assistant_pending'
+                    ORDER BY id DESC LIMIT ?)''', (chat_id, chat_id, self.max_history))
+            return added
+
+    @staticmethod
+    def inbox_reference(chat_id, account_ref, mid):
+        return 'history:' + hashlib.sha256(json.dumps(
+            [account_ref, chat_id, str(mid)], separators=(',', ':')).encode()).hexdigest()
+
+    def has_history_message(self, chat_id, source):
+        with closing(sqlite3.connect(self.db_path, timeout=1)) as conn:
+            return conn.execute('SELECT 1 FROM messages WHERE chat_id=? AND source_id=?', (chat_id, source)).fetchone() is not None
 
     def latest_item_id_by_chat(self, chat_id):
         """Return the most recent item context for one chat, if available."""

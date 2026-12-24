@@ -190,6 +190,14 @@ class PrivateAuthStorage:
             if descriptor is not None:
                 os.close(descriptor)
 
+    def request_catalog_refresh(self, account_ref, requested_at):
+        """Notify the shop consumer without copying any inbox data or credentials."""
+        self._write_private_file(
+            os.path.join(self.state_dir, 'catalog_refresh.json'),
+            json.dumps({'version': 1, 'account_ref': account_ref, 'requested_at': requested_at},
+                       allow_nan=False, separators=(',', ':')),
+        )
+
     def load_long_cookie_header(self, fallback=""):
         """读取长期 Cookie 基线；文件不存在时兼容现有环境变量注入。"""
         try:

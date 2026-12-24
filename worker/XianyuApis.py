@@ -523,7 +523,9 @@ class XianyuApis:
             f"https://h5api.m.goofish.com/h5/{name}/1.0/",
             payload,
             attempts=1 if single_send else self.trade_max_attempts,
-            value_type=None if name == self.SELLER_SUMMARY_API else "string",
+            # The seller workbench uses string-valued list reads, but leaves
+            # the feedback mutation at the endpoint's native types.
+            value_type=None if name in (self.SELLER_SUMMARY_API, "mtop.taobao.idle.merchant.rate.create") else "string",
             headers=self.SELLER_ORIGIN_HEADERS,
             single_send=single_send,
         )
@@ -602,7 +604,7 @@ class XianyuApis:
         order_id = self._validate_order_id(order_id)
         if order_id.startswith("0") or type(rate) is not int or rate not in (1, -1, 0):
             raise ValueError("invalid rating target or level")
-        if not isinstance(text, str) or not text.strip() or len(text) > 500:
+        if not isinstance(text, str) or not text.strip() or len(text.encode('utf-16-le')) > 400:
             raise ValueError("invalid rating text")
         if type(anonymous) is not bool:
             raise ValueError("anonymous must be a boolean")

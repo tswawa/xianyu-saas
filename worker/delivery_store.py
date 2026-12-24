@@ -689,6 +689,13 @@ class DeliveryStore:
             ).fetchone()
             if earlier is not None:
                 return None
+            if row['last_error'] == 'awaiting_listing' and not self._scope_wait_current(conn, row, now):
+                # A seller reply, later buyer message or payment may have arrived
+                # while waiting. Never reply to the older question first.
+                conn.execute('''UPDATE inbound_events SET status='ignored', payload='{}',
+                    last_error='listing_superseded', updated_at=?, completed_at=? WHERE event_key=?''',
+                    (now, now, event_key))
+                return None
             cursor = conn.execute(
                 """
                 UPDATE inbound_events
@@ -755,6 +762,29 @@ class DeliveryStore:
                 """,
                 (clean_reason, now, now, str(event_key)),
             )
+
+    @staticmethod
+    def _scope_wait_current(conn, row, now):
+        return (0 <= now - row['created_at'] < 120 and not conn.execute('''
+            SELECT 1 FROM inbound_events WHERE chat_id=? AND rowid>? AND status='pending' LIMIT 1''',
+            (row['chat_id'], row['event_sequence'])).fetchone())
+
+    def defer_inbound_scope(self, event_key: str) -> bool:
+        """Give a new listing time to sync without failing the inbound queue.
+
+        Keep the original event and ordering. Never hold up a newer message
+        for this conversation or spend an ordinary transport retry on a read.
+        """
+        now = self.now_fn()
+        with self._transaction() as conn:
+            row = conn.execute('''SELECT rowid AS event_sequence,chat_id,created_at FROM inbound_events
+                WHERE event_key=? AND status='processing' ''', (event_key,)).fetchone()
+            if row is None or not self._scope_wait_current(conn, row, now):
+                return False
+            conn.execute('''UPDATE inbound_events SET status='pending', last_error='awaiting_listing',
+                attempt_count=MAX(0,attempt_count-1), next_attempt_at=?, updated_at=?
+                WHERE event_key=? AND status='processing' ''', (now + 4, now, event_key))
+            return True
 
     def requeue_inbound_event(self, event_key: str, error: str) -> str:
         now = self.now_fn()

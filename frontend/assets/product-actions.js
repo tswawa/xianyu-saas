@@ -5,7 +5,7 @@
   const outcomes = { verified: "已核验在售", submitted: "平台已受理", rejected: "平台未受理", unknown: "提交结果未知" };
   const checks = { pending: "待同步核对", matched: "核对结果与目标一致", different: "最新同步与目标不一致", unavailable: "最新同步无法核对" };
   const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-  const icon = name => `<svg class="icon" aria-hidden="true"><use href="/xianyu-saas/assets/icons.svg?v=20261219-01#${name}"></use></svg>`;
+  const icon = name => `<svg class="icon" aria-hidden="true"><use href="/xianyu-saas/assets/icons.svg?v=20261224-04#${name}"></use></svg>`;
 
   function changeText(change) {
     const unit = change.action === "price" ? "¥" : "";
@@ -97,6 +97,7 @@
     const valid = () => !signal.aborted && panel.parentNode === root && env.valid();
     const blocked = new Set();
     let data, editing, preview;
+    let operationGeneration = 0;
     let mode = "list", status = "在售", page = 1, offlinePage = 1;
     let thumbnails = new Map();
 
@@ -176,9 +177,13 @@
       find("details").hidden = !list.childElementCount;
     }
 
-    async function load({ refresh = false, offShelf } = {}) {
-      const result = await env.api(path, { signal });
-      if (!valid()) return;
+    async function load({ refresh = false, offShelf, background = false } = {}) {
+      // Never replace the action revision underneath an editor or a preview.
+      const generation = operationGeneration;
+      const busy = () => fields.disabled || dialog.open || document.hidden || generation !== operationGeneration;
+      if (background && busy()) return false;
+      const result = await env.api(path, { signal, timeoutMs: background ? 10000 : 0 });
+      if (!valid() || (background && busy())) return false;
       if (refresh || data?.revision !== result.revision) blocked.clear();
       if (data?.revision !== result.revision) offlinePage = 1;
       else if (offShelf) offlinePage = offShelf.more ? offlinePage + 1 : 1;
@@ -292,6 +297,7 @@
 
     async function run(task, change) {
       if (!valid() || fields.disabled) return;
+      operationGeneration++;
       setBusy(true);
       try {
         await task(change);
@@ -367,6 +373,7 @@
       await env.refresh();
       if (valid()) await load({ refresh: true });
     });
+    env.onCatalogChange?.(() => load({ background: true }));
     void run(load);
     return () => {
       controller.abort();

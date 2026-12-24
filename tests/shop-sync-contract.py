@@ -129,8 +129,28 @@ def classification_contract():
     assert "verification_required" in shop_sync.PERSISTED_SYNC_CODES
 
 
+def large_catalog_contract():
+    for total in (121, 500, 501):
+        pages = []
+
+        def page(api, data, spm):
+            if api == shop_sync.PROFILE_API:
+                return success({'nick': '大店铺'})
+            number, size = data['pageNumber'], data['pageSize']
+            pages.append(number)
+            start, end = (number-1)*size, min(total, number*size)
+            return success({'cardList': [{'itemId': str(i+1), 'title': '测试商品'} for i in range(start, end)],
+                            'nextPage': end < total})
+
+        result = shop_sync.sync_shop('unb=123456; _m_h5_tk=token-value_abc; sid=contract', request_func=page)
+        assert result['product_count'] == min(total, 500)
+        assert result['truncated'] == (total > 500)
+        assert pages == list(range(1, min(25, (total+19)//20)+1))
+
+
 def main():
     classification_contract()
+    large_catalog_contract()
     calls = []
 
     def fake_request(api, data, spm):

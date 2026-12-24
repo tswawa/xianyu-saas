@@ -1,7 +1,6 @@
 """Seller transactions. HTTP reads local snapshots, only the connected shop Worker talks to the platform."""
 from __future__ import annotations
 
-import re
 import sqlite3
 import time
 from contextlib import contextmanager, closing
@@ -10,53 +9,14 @@ from decimal import Decimal
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
 
 import records
-from account_storage import AccountStorage
-from shop_sync import load_verified_snapshot
+import sync_schedule
+from account_storage import AccountStorage, AccountStorageError
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS trades (
- order_id TEXT PRIMARY KEY, item_id TEXT, title TEXT, buyer_id TEXT,
- state TEXT NOT NULL DEFAULT 'unknown', amount TEXT, quantity INTEGER,
- created_at REAL, completed_at REAL, orders_at REAL,
- seller_rating TEXT NOT NULL DEFAULT 'unknown', buyer_rated INTEGER, ratings_at REAL,
- order_permission TEXT, rating_permission TEXT,
- refund TEXT NOT NULL DEFAULT 'unknown', refund_amount TEXT, refunds_at REAL, refund_changed_at REAL,
- observed_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS trade_completed ON trades(completed_at,order_id);
-CREATE INDEX IF NOT EXISTS trade_ratings ON trades(seller_rating,completed_at);
-CREATE INDEX IF NOT EXISTS trade_refunds ON trades(refund,refunds_at);
-CREATE TABLE IF NOT EXISTS streams (
- source TEXT PRIMARY KEY, status TEXT DEFAULT 'never', last_success REAL, requested REAL DEFAULT 0,
- retry_at REAL DEFAULT 0, page INTEGER DEFAULT 1, total INTEGER, message TEXT DEFAULT '',
- seen INTEGER DEFAULT 0, cycle REAL DEFAULT 0, automatic INTEGER NOT NULL DEFAULT 0
-);
-INSERT OR IGNORE INTO streams(source) VALUES ('orders'),('ratings'),('refunds'),('metrics'),('metrics1'),('metrics30');
-CREATE TABLE IF NOT EXISTS traffic (
- days INTEGER PRIMARY KEY, views INTEGER NOT NULL, exposures INTEGER NOT NULL, observed_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS preferences (
- id INTEGER PRIMARY KEY CHECK(id=1), auto_sync INTEGER DEFAULT 0, mode TEXT DEFAULT 'off',
- text TEXT DEFAULT '', level TEXT DEFAULT 'positive', anonymous INTEGER DEFAULT 0,
- delay INTEGER DEFAULT 30, enabled_at REAL, revision INTEGER DEFAULT 0
-);
-INSERT OR IGNORE INTO preferences(id) VALUES(1);
-CREATE TABLE IF NOT EXISTS rating_templates (
- name TEXT PRIMARY KEY, text TEXT NOT NULL, level TEXT NOT NULL, anonymous INTEGER NOT NULL,
- updated_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS rating_jobs (
- order_id TEXT PRIMARY KEY, origin TEXT NOT NULL, status TEXT NOT NULL, reason TEXT DEFAULT '',
- text TEXT NOT NULL, level TEXT NOT NULL, anonymous INTEGER NOT NULL, revision INTEGER NOT NULL,
- created_at REAL NOT NULL, due_at REAL NOT NULL, updated_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS rating_due ON rating_jobs(status,due_at);
-PRAGMA user_version=1;
-"""
+_UNSPECIFIED = object()
 
 
 class Rating(BaseModel):
@@ -64,12 +24,27 @@ class Rating(BaseModel):
     text: StrictStr = Field(max_length=200)
     anonymous: StrictBool = False
 
+    @field_validator('text')
+    @classmethod
+    def check_feedback_length(cls, text):
+        # Match the seller's HTML textarea, including surrogate pairs.
+        if len(text.encode('utf-16-le')) > 400:
+            raise ValueError('评价内容最多 200 字，部分表情占两个字符')
+        return text
+
 
 class Preferences(Rating):
-    auto_sync: StrictBool
+    auto_sync: StrictBool = True  # Accepted from old clients; cannot control reads.
+    confirmed: StrictBool = False
     mode: Literal['off', 'completed', 'buyer_first']
     delay: int = Field(ge=0, le=10080, strict=True)
     revision: int = Field(ge=0, strict=True)
+
+
+class SyncInterval(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    interval_minutes: int = Field(ge=sync_schedule.MIN_MINUTES, le=sync_schedule.MAX_MINUTES, strict=True)
+    interval_revision: int = Field(ge=0, strict=True)
 
 
 class AutoSync(BaseModel):
@@ -83,76 +58,51 @@ class Template(Rating):
 
 
 class Submit(Rating):
-    confirmed: Literal[True]
+    confirmed: StrictBool
     order_id: StrictStr = Field(pattern=r'^[0-9]{1,64}$')
     observed_at: float
 
 
 def _identity(uid, key):
-    snapshot = load_verified_snapshot(uid, key)
-    ref = snapshot.get('account_ref') if snapshot else None
-    if isinstance(ref, str) and re.fullmatch('[0-9a-f]{16}', ref):
-        return ref
-    return None
+    try:
+        return sync_schedule.verified_ref(AccountStorage(records.TENANTS_ROOT), uid, key)
+    except (AccountStorageError, OSError):
+        return None
 
 
 @contextmanager
-def _database(uid, key, *, write=False, expected=None):
+def _database(uid, key, *, write=False, expected=_UNSPECIFIED):
     """Use a different database for every verified seller, including a rebound account."""
     ref = _identity(uid, key)
-    if not ref or (expected and expected != ref):
+    if not ref or (expected is not _UNSPECIFIED and expected != ref):
         if write:
             raise HTTPException(409, '请先连接当前店铺并同步商品')
         yield None
         return
-    name = f'trades-{ref}.db'
     try:
-        path = records._orders_file(uid, key, name)
-        if path is None and not write:
-            yield None
-            return
-        if path is None:
-            storage = AccountStorage(records.TENANTS_ROOT)
-            try:
-                storage.create_text(uid, key, name, '')
-            except FileExistsError:
-                pass
-            path = records._orders_file(uid, key, name)
-        if not path or path.stat().st_nlink != 1:
-            raise records.OrdersUnavailableError()
-        for suffix in ('-wal', '-shm', '-journal'):
-            records._orders_file(uid, key, name + suffix)
-        with closing(sqlite3.connect(path.as_uri() + ('?mode=rw' if write else '?mode=ro'), uri=True, timeout=2)) as db:
-            db.row_factory = sqlite3.Row
-            version = db.execute('PRAGMA user_version').fetchone()[0]
-            if write and version == 0:
-                db.executescript('BEGIN IMMEDIATE;\n' + SCHEMA + '\nCOMMIT;')
-            elif version != 1:
-                raise records.OrdersUnavailableError()
-            if not write:
-                db.execute('PRAGMA query_only=ON')
+        storage = AccountStorage(records.TENANTS_ROOT)
+        with sync_schedule.connection(storage, uid, key, ref, write=write) as db:
+            if db is None:
+                yield None
+                return
             with db:
                 db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
                 yield db
-    except (records.OrdersUnavailableError, OSError, sqlite3.Error) as exc:
+    except (AccountStorageError, OSError, sqlite3.Error) as exc:
         raise HTTPException(503, '交易快照暂不可用，请稍后再试') from exc
 
 
 def _settings(db):
+    cadence = sync_schedule.schedule_settings(db)
     if db is None:
         return {'mode': 'off', 'text': '', 'anonymous': False, 'level': 'positive', 'delay': 30,
-                'revision': 0, 'auto_sync': False, 'enabled_at': None}
+                'revision': 0, 'auto_sync': True, 'enabled_at': None, **cadence}
     row = dict(db.execute('SELECT * FROM preferences WHERE id=1').fetchone())
-    for name in ('auto_sync', 'anonymous'):
-        row[name] = bool(row[name])
-    return row
-
-
-def _cancel_periodic_sync(db):
-    # Manual requests and rating checks are independent of the periodic setting.
-    db.execute("""UPDATE streams SET requested=0, automatic=0, page=1, seen=0,
-        status=CASE WHEN last_success IS NULL THEN 'never' ELSE 'stale' END
-        WHERE automatic=1 AND requested>0""")
+    # A disabled legacy setup is not consent to publish, even if it retained a mode.
+    if (row['auto_sync'] != 1 or not row['enabled_at'] or not (row['text'] or '').strip()
+            or row['mode'] not in ('completed', 'buyer_first')):
+        row.update(mode='off', enabled_at=None)
+    return {**row, 'anonymous': bool(row['anonymous']), 'auto_sync': True, **cadence}
 
 
 def _templates(db):
@@ -200,6 +150,15 @@ def _deliveries(uid, key, ids):
         return {}
 
 
+# The order list may keep offering RATE after the seller endpoint refused it.
+# Use the same decision for previously saved rows, filters, and manual submissions.
+_RATING_STATE = """CASE WHEN t.seller_rating != 'rated' AND j.status='rejected' AND (
+    j.reason IN ('rating_expired','already_rated') OR
+    (j.reason='rating_not_allowed' AND (t.rating_permission IS NOT 'eligible'
+        OR COALESCE(t.ratings_at,0)<=j.updated_at)))
+    THEN 'ineligible' ELSE t.seller_rating END"""
+
+
 def _read_list(db, view, state, q, page, size, start, end):
     filters, params = [], []
     if view == 'ratings':
@@ -209,7 +168,7 @@ def _read_list(db, view, state, q, page, size, start, end):
     if state != 'all':
         field, choices = {
             'orders': ('t.state', ('awaiting_payment','awaiting_shipment','shipped','completed','closed','unknown')),
-            'ratings': ('t.seller_rating', ('eligible','rated','ineligible','unknown')),
+            'ratings': (_RATING_STATE, ('eligible','rated','ineligible','unknown')),
             'refunds': ('t.refund', ('active','refunded','withdrawn')),
         }[view]
         if state not in choices:
@@ -231,12 +190,13 @@ def _read_list(db, view, state, q, page, size, start, end):
     if filters:
         source += ' WHERE ' + ' AND '.join(filters)
     total = db.execute('SELECT COUNT(*)' + source, params).fetchone()[0]
-    results = db.execute('SELECT t.*,j.status AS task_status,j.reason AS task_reason,j.due_at,j.updated_at AS task_updated_at' + source +
+    results = db.execute(f'SELECT t.*, {_RATING_STATE} AS rating_state, j.origin AS task_origin,j.status AS task_status,j.reason AS task_reason,j.due_at,j.updated_at AS task_updated_at' + source +
                          ' ORDER BY COALESCE(t.created_at,t.completed_at,0) DESC, t.order_id DESC LIMIT ? OFFSET ?',
                          params + [size, (page - 1) * size])
     items = []
     for row in results:
         item = dict(row)
+        item['seller_rating'] = item.pop('rating_state')
         if item['buyer_rated'] is not None:
             item['buyer_rated'] = bool(item['buyer_rated'])
         items.append(item)
@@ -340,39 +300,47 @@ def router(ctx):
             db.execute("UPDATE streams SET requested=?,status='queued',message='',automatic=0 WHERE requested=0 AND retry_at<=?", (now,now))
             return {'sources': _sources(db)}
 
+    @routes.put('/sync-interval')
+    def sync_interval(body: SyncInterval, user=auth, account=shop):
+        ctx._require_permission(user, 'shop.configure')
+        with _database(user['id'], account['account_key'], write=True, expected=account['account_ref']) as db:
+            current = sync_schedule.schedule_settings(db)
+            if body.interval_revision != current['interval_revision']:
+                raise HTTPException(409, '同步时间已变化，请刷新后重新设置')
+            if body.interval_minutes != current['interval_minutes']:
+                db.execute('UPDATE sync_schedule SET interval_minutes=?,revision=revision+1 WHERE id=1',
+                           (body.interval_minutes,))
+            return sync_schedule.schedule_settings(db)
+
     @routes.put('/auto-sync')
     def auto_sync(body: AutoSync, user=auth, account=shop):
         ctx._require_permission(user, 'shop.configure')
+        if not body.auto_sync:
+            raise HTTPException(409, '本店自动同步常驻，请调整同步时间')
         with _database(user['id'], account['account_key'], write=True, expected=account['account_ref']) as db:
-            # BEGIN IMMEDIATE keeps this check and update atomic with rating settings and scheduling.
             prefs = _settings(db)
             if body.revision != prefs['revision']:
                 raise HTTPException(409, '设置已变化，请刷新后重新操作')
-            if body.auto_sync == prefs['auto_sync']:
-                return prefs  # Keep the revision of already queued ratings valid.
-            if prefs['mode'] != 'off':
-                raise HTTPException(409, '请先在评价管理中关闭自动评价，再更改自动同步')
-            db.execute('UPDATE preferences SET auto_sync=?,revision=revision+1 WHERE id=1', (body.auto_sync,))
-            if not body.auto_sync:
-                _cancel_periodic_sync(db)
-            return _settings(db)
+            return prefs
 
     @routes.put('/settings')
     def settings(body: Preferences, user=auth, account=shop):
         ctx._require_permission(user, 'shop.configure')
-        if body.mode != 'off' and (not body.text.strip() or not body.auto_sync):
-            raise HTTPException(400, '自动评价需要启用定时同步并填写评价内容')
+        enabled = body.mode != 'off'
+        if enabled and (not body.text.strip() or not body.confirmed or not body.auto_sync):
+            raise HTTPException(400, '请填写评价内容并确认启用自动评价')
         with _database(user['id'], account['account_key'], write=True, expected=account['account_ref']) as db:
-            now = time.time()
-            changed = db.execute('''UPDATE preferences SET mode=?,text=?,level=?,anonymous=?,delay=?,auto_sync=?,
-                enabled_at=CASE WHEN ?='off' THEN NULL WHEN mode='off' THEN ? ELSE enabled_at END,
-                revision=revision+1 WHERE id=1 AND revision=?''', (body.mode,body.text.strip(),body.level,
-                body.anonymous,body.delay,body.auto_sync,body.mode,now,body.revision))
-            if not changed.rowcount:
+            prefs = _settings(db)
+            if body.revision != prefs['revision']:
                 raise HTTPException(409, '设置已变化，请刷新后重新操作')
-            db.execute("DELETE FROM rating_jobs WHERE origin='auto' AND status='pending'")
-            if not body.auto_sync:
-                _cancel_periodic_sync(db)
+            now = time.time()
+            enabled_at = (prefs['enabled_at'] or now) if enabled else None
+            db.execute('''UPDATE preferences SET mode=?,text=?,level=?,anonymous=?,delay=?,auto_sync=?,
+                enabled_at=?,revision=revision+1 WHERE id=1''', (body.mode,body.text.strip(),body.level,
+                body.anonymous,body.delay,enabled,enabled_at))
+            # Preserve the order-id fence: a later read must not resurrect a cancelled task.
+            db.execute("""UPDATE rating_jobs SET status='skipped',reason='settings_changed',updated_at=?
+                          WHERE origin='auto' AND status='pending'""", (now,))
             return _settings(db)
 
     @routes.post('/templates')
@@ -399,20 +367,26 @@ def router(ctx):
     @routes.post('/rating')
     def submit(body: Submit, user=auth, account=shop):
         ctx._require_permission(user, 'shop.configure')
-        if not body.confirmed or not body.text.strip():
-            raise HTTPException(400, '请填写并确认对本次交易的评价')
+        if not body.confirmed:
+            raise HTTPException(422, '请确认对本次交易的评价')
+        if not body.text.strip():
+            raise HTTPException(400, '请填写评价内容')
         if not ctx.worker_manager.is_running(user['id'], account['account_key']):
             raise HTTPException(409, '店铺未运行')
         now = time.time()
         with _database(user['id'], account['account_key'], write=True, expected=account['account_ref']) as db:
-            row = db.execute('SELECT * FROM trades WHERE order_id=?', (body.order_id,)).fetchone()
+            row = db.execute(f'''SELECT t.*, {_RATING_STATE} AS rating_state, j.reason AS task_reason
+                FROM trades t LEFT JOIN rating_jobs j USING(order_id) WHERE t.order_id=?''', (body.order_id,)).fetchone()
+            if row and row['rating_state'] == 'ineligible' and row['task_reason'] == 'rating_not_allowed':
+                raise HTTPException(409, '闲鱼暂不允许评价这笔订单')
             if (not row or row['observed_at'] != body.observed_at or row['state'] != 'completed'
                     or not row['item_id'] or not row['buyer_id']
-                    or row['seller_rating'] != 'eligible' or row['refund'] != 'none'
+                    or row['rating_state'] != 'eligible' or row['refund'] != 'none'
                     or min(row['orders_at'] or 0, row['ratings_at'] or 0) < now - 1800):
                 raise HTTPException(409, '请先同步订单，核实成交状态、评价资格及售后情况')
             try:
-                db.execute("DELETE FROM rating_jobs WHERE order_id=? AND status IN ('skipped','rejected') AND updated_at<?",
+                db.execute("""DELETE FROM rating_jobs WHERE order_id=? AND status IN ('skipped','rejected')
+                           AND reason NOT IN ('rating_expired','already_rated') AND updated_at<?""",
                            (body.order_id, min(row['orders_at'], row['ratings_at'])))
                 db.execute('''INSERT INTO rating_jobs(order_id,origin,status,text,level,anonymous,revision,created_at,due_at,updated_at)
                     VALUES(?,'manual','pending',?,?,?,0,?,?,?)''',

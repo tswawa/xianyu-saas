@@ -235,6 +235,7 @@ def _run_shop_sync_owned(
     lease_owner_prefix: str = "sync",
     before_replace_persist: Callable | None = None,
     ensure_connection: Callable = lambda: None,
+    refresh_guard: Callable | None = None,
     credential_snapshot: str | None = None,
     authorization_observer: Callable | None = None,
 ) -> dict:
@@ -274,6 +275,8 @@ def _run_shop_sync_owned(
             or current_generation != account_generation
         ):
             raise ShopSyncPersistenceError("店铺已删除或停用，本次同步结果已丢弃")
+        if refresh_guard is not None:
+            refresh_guard()
 
     ensure_account_current()
     previous_cookie = read_secret(user_id, "cookies.txt", account_key) if replace_cookie else ""
@@ -347,6 +350,13 @@ def _run_shop_sync_owned(
             )
             if not request_header:
                 raise ShopSyncError("cookie_expired", "登录已过期，请重新扫码")
+        if refresh_guard is not None:
+            # An unattended request must not follow a mismatched refreshed
+            # login, even if the baseline Cookie itself is still valid.
+            _, merged = parse_cookie_header(request_header)
+            if account_ref(merged) != attempted_account_ref:
+                raise ShopIdentityError("shop_identity_unconfirmed")
+            refresh_guard()
         snapshot = sync_func(request_header)
         ensure_account_current()
         if snapshot.get("account_ref") != attempted_account_ref:
@@ -356,7 +366,11 @@ def _run_shop_sync_owned(
         # A failed replacement must not make a still-valid previous account
         # look broken. Checks against a saved Cookie do persist a blocking
         # result so the next status request can explain what needs attention.
-        if error.code in PERSISTED_SYNC_CODES and not replace_cookie:
+        # A background read can race the Worker's cookie renewal. Only an
+        # explicit platform challenge or restriction should block the shop.
+        if (error.code in PERSISTED_SYNC_CODES and not replace_cookie
+                and (refresh_guard is None or error.code in {
+                    "verification_required", "risk_control", "account_restricted"})):
             try:
                 ensure_account_current()
                 save_sync_state(
@@ -366,7 +380,10 @@ def _run_shop_sync_owned(
                     account_ref_value=attempted_account_ref,
                     account_key=account_key,
                 )
-            except (OSError, ShopSyncPersistenceError):
+            except ShopSyncPersistenceError:
+                if refresh_guard is not None:
+                    raise
+            except OSError:
                 pass
             sync_account_state(user_id, error.code, account=account)
         raise
@@ -390,6 +407,13 @@ def _run_shop_sync_owned(
             write_secret(user_id, "mtop_cookies.json", "{}", account_key)
         ensure_account_current()
         save_snapshot(user_id, snapshot, account_key)
+        if refresh_guard is not None and not replace_cookie:
+            # Catalog freshness is not a new login verification.
+            ensure_account_current()
+            db.update_shop_account_if_current(
+                user_id, account_id, account_generation, last_sync_at=time.time(),
+            )
+            return snapshot
         try:
             ensure_account_current()
             save_sync_state(

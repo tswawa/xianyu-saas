@@ -153,7 +153,7 @@ def assert_order_queries(client, user_id, storage):
             record_key = f"same-first-14--{index:05}"
             con.execute("INSERT INTO delivery_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
                 record_key, statuses[index % len(statuses)], base + index // 3, base + index // 3,
-                str(429175119103700000 + index), "100001", "buyer-%_\\literal" if index == 2 else "buyer-001",
+                str(800000000000000000 + index), "100001", "buyer-%_\\literal" if index == 2 else "buyer-001",
                 "order-chat", 1, "0.00" if index == 0 else None if index == 1 else "0.18", "2", base,
                 base + 30 if index % 12 == 4 else None, None, "redeem",
                 "inventory_empty" if index % 12 == 5 else "private-error-SECRET" if index % 12 == 10 else None,
@@ -193,13 +193,13 @@ def assert_order_queries(client, user_id, storage):
     for status, count in data["status_counts"].items():
         filtered = client.get("/api/bot/orders", params={"page": 1, "status": status}, headers=headers).json()
         assert filtered["total"] == count
-    for keyword, field, expected in (("same-first-14--00000", "order_id", 1), ("429175119103700002", "order_id", 1),
+    for keyword, field, expected in (("same-first-14--00000", "order_id", 1), ("800000000000000002", "order_id", 1),
                                      ("%_\\literal", "buyer_id", 1), ("' OR 1=1 --", "all", 0), ("100001", "item_id", 240)):
         search = client.get("/api/bot/orders", params={"page": 1, "q": keyword, "search_field": field}, headers=headers).json()
         assert search["total"] == expected, search
         assert search["status_counts"]["all"] == expected
     first = client.get("/api/bot/orders", params={"page": 1, "q": "same-first-14--00000"}, headers=headers).json()["orders"][0]
-    assert first["paid_amount"] == "0.00" and first["platform_order_id"] == "429175119103700000"
+    assert first["paid_amount"] == "0.00" and first["platform_order_id"] == "800000000000000000"
     assert first["item_title"] == "商品-810001" and first["item_image_url"] == ""
     assert first["paid_amount"] != snapshot["products"][0]["price"], "never substitute a product price for the paid amount"
     assert len(first["order_key"]) > 14 and first["created_at"].endswith("+00:00")

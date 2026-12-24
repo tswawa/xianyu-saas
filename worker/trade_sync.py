@@ -23,15 +23,22 @@ FIELDS = {
     'refunds': ('refund', 'refund_amount'),
 }
 POLL_SECONDS = 8
-SYNC_INTERVAL = 900
+DEFAULT_MINUTES = 5
+RATING_FRESHNESS = 1800
 PROTECTED_ERRORS = {'risk_control', 'session_expired', 'verification_required', 'account_restricted'}
 PROTECTED_BACKOFF = 1800
 METRIC_BACKOFF = 1800
 
 
 def database(agent):
-    ref = hashlib.sha256(str(agent.myid).encode()).hexdigest()[:16]
+    seller = str(agent.myid)
+    if not re.fullmatch('[0-9]{1,64}', seller):
+        return None
+    ref = hashlib.sha256(seller.encode()).hexdigest()[:16]
     root = Path(agent.state_dir)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+        raise OSError('invalid transaction directory')
     path = root / f'trades-{ref}.db'
     if not path.is_file():
         return None
@@ -90,9 +97,11 @@ def save_fact(db, source, row, now):
                 changes['refund_changed_at'] = now
             if changes['refund'] != 'refunded':
                 changes['refund_amount'] = None
+    if source in ('orders', 'ratings') and row.get('level_selectable') is False:
+        changes['order_permission' if source == 'orders' else 'rating_permission'] = 'ineligible'
     facts = {**(dict(old) if old else {}), **changes}
     signals = {facts.get('order_permission'), facts.get('rating_permission')} - {None}
-    if facts.get('seller_rating') == 'rated' or 'rated' in signals:
+    if (old and old['seller_rating'] == 'rated') or facts.get('seller_rating') == 'rated' or 'rated' in signals:
         changes['seller_rating'] = 'rated'
     elif 'ineligible' in signals:
         changes['seller_rating'] = 'ineligible'
@@ -102,6 +111,17 @@ def save_fact(db, source, row, now):
     else:
         changes['seller_rating'] = 'unknown'
     changes[STAMPS[source]] = now
+    # Only explicit, newer permission on the ratings list can reverse a
+    # refusal. A generic RATE button on the order list is insufficient.
+    if changes['seller_rating'] != 'rated':
+        refusal = db.execute("""SELECT reason, updated_at FROM rating_jobs
+            WHERE order_id=? AND status='rejected'""", (oid,)).fetchone()
+        if refusal:
+            fresh_permission = (facts.get('rating_permission') == 'eligible'
+                                and (changes.get('ratings_at', facts.get('ratings_at')) or 0) > refusal['updated_at'])
+            if refusal['reason'] in ('rating_expired', 'already_rated') or (
+                    refusal['reason'] == 'rating_not_allowed' and not fresh_permission):
+                changes['seller_rating'] = 'ineligible'
     changes['observed_at'] = max(now, old['observed_at'] if old else now)
     db.execute('INSERT OR IGNORE INTO trades(order_id,observed_at) VALUES(?,?)', (oid, now))
     columns = ','.join(k + '=?' for k in changes)
@@ -136,53 +156,93 @@ def save_page(db, source, batch, now, *, requested=None):
             now if more else 0, now + (POLL_SECONDS if more else 60),cycle,source))
 
 
+def interval_seconds(db):
+    # The standalone Worker can encounter v1 databases before JobConsumer's first pass.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_schedule'").fetchone():
+        row = db.execute('SELECT interval_minutes,revision FROM sync_schedule WHERE id=1').fetchone()
+        # A saved 15-minute interval has a positive revision. Before the
+        # consumer migrates an untouched store, use the new default here too.
+        if row and (row[0], row[1]) != (15, 0) and type(row[0]) is int and 5 <= row[0] <= 1440:
+            return row[0] * 60
+    return DEFAULT_MINUTES * 60
+
+
+def rating_enabled(prefs):
+    # The legacy bit is an additional consent guard, never a switch for reads.
+    return (prefs['auto_sync'] == 1 and bool(prefs['enabled_at']) and prefs['mode'] in ('completed', 'buyer_first')
+            and bool((prefs['text'] or '').strip()))
+
+
 def schedule(db, now):
-    with db:
-        db.execute('BEGIN IMMEDIATE')
-        prefs = db.execute('SELECT * FROM preferences WHERE id=1').fetchone()
-        if prefs['auto_sync']:
-            # Traffic is best-effort on explicit /sync. Never keep retrying the analytics endpoint on a timer.
-            db.execute("""UPDATE streams SET requested=?,status='queued',automatic=1
-                        WHERE source IN ('orders','ratings','refunds') AND requested=0 AND retry_at<=?
-                        AND COALESCE(last_success,0)<=? AND status NOT IN ('unsupported','forbidden')""",
-                       (now,now,now-SYNC_INTERVAL))
-        if prefs['mode'] != 'off' and prefs['enabled_at'] and prefs['auto_sync']:
-            db.execute('''INSERT OR IGNORE INTO rating_jobs
-                (order_id,origin,status,text,level,anonymous,revision,created_at,due_at,updated_at)
-                SELECT order_id,'auto','pending',?,?,?,?,?,completed_at+?,? FROM trades
+    # A partial page also advances last_success. Resume its cursor after
+    # retry_at; the shop interval gates only the start of a new cycle.
+    due = """WHERE requested=0 AND retry_at<=? AND (page>1 OR last_success IS NULL OR last_success<=?)
+                    AND status NOT IN ('unsupported','forbidden') AND (
+                        source IN ('orders','ratings','refunds') OR
+                        (source IN ('metrics','metrics1','metrics30') AND NOT EXISTS (
+                            SELECT 1 FROM streams m WHERE m.source IN ('metrics','metrics1','metrics30')
+                            AND m.status IN ('unsupported','forbidden'))))"""
+    eligible = '''FROM trades
                 WHERE state='completed' AND seller_rating='eligible' AND refund='none'
                 AND completed_at>=? AND completed_at<=? AND orders_at>=? AND ratings_at>=?
                 AND (?!='buyer_first' OR buyer_rated=1)
                 AND NOT EXISTS(SELECT 1 FROM rating_jobs j WHERE j.order_id=trades.order_id)
-                ORDER BY completed_at LIMIT 50''',
+                '''
+
+    def rating_args(prefs):
+        return (prefs['enabled_at'], now, now-RATING_FRESHNESS, now-RATING_FRESHNESS, prefs['mode'])
+
+    # Idle polls should not take the shop's writer lock. Recheck the interval
+    # and rating consent under that lock before actually queuing work.
+    streams_due = db.execute('SELECT 1 FROM streams ' + due, (now, now-interval_seconds(db))).fetchone()
+    if not streams_due:
+        prefs = db.execute('SELECT * FROM preferences WHERE id=1').fetchone()
+        if not rating_enabled(prefs) or not db.execute('SELECT 1 ' + eligible + ' LIMIT 1', rating_args(prefs)).fetchone():
+            return
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if streams_due:
+            db.execute("UPDATE streams SET requested=?,status='queued',automatic=1 " + due,
+                       (now, now, now-interval_seconds(db)))
+        prefs = db.execute('SELECT * FROM preferences WHERE id=1').fetchone()
+        if rating_enabled(prefs):
+            db.execute('''INSERT OR IGNORE INTO rating_jobs
+                (order_id,origin,status,text,level,anonymous,revision,created_at,due_at,updated_at)
+                SELECT order_id,'auto','pending',?,?,?,?,?,completed_at+?,? ''' + eligible + ' ORDER BY completed_at LIMIT 50',
                 (prefs['text'],prefs['level'],prefs['anonymous'],prefs['revision'],now,prefs['delay']*60,now,
-                 prefs['enabled_at'],now,now-1800,now-1800,prefs['mode']))
+                 *rating_args(prefs)))
 
 
 async def execute_rating(agent, db, job):
     oid = job['order_id']
-    # Independent, fresh seller-side checks. Reject missing or ambiguous facts.
-    target = await agent._call_xianyu_api(seller_reader.read_rating_target, agent.xianyu, oid, fatal_auth=False)
+    # Never catch up old pending writes on restart. A deliberate delay is measured
+    # from the due time, not from creation; every submission still needs a live pair.
+    expires = max(job['created_at'], job['due_at']) + RATING_FRESHNESS
+    target = None
+    if time.time() <= expires:
+        target = await agent._call_xianyu_api(seller_reader.read_rating_target, agent.xianyu, oid, fatal_auth=False)
     with db:
         db.execute('BEGIN IMMEDIATE')
         prefs = db.execute('SELECT * FROM preferences').fetchone()
         stored = db.execute('SELECT * FROM trades WHERE order_id=?', (oid,)).fetchone()
         now = time.time()
-        valid = (stored and target and target.get('order_id') == oid and target.get('state') == 'completed'
+        valid = (job['origin'] in ('manual', 'auto') and now <= expires
+                 and stored and target and target.get('order_id') == oid and target.get('state') == 'completed'
                  and stored['state'] == 'completed' and stored['seller_rating'] == 'eligible'
                  and stored['refund'] == 'none' and target.get('refund') == 'none'
-                 and target.get('seller_rating') == 'eligible'
+                 and target.get('seller_rating') == 'eligible' and target.get('level_selectable') is True
                  and stored['item_id'] and stored['buyer_id']
                  and all(stored[k] == target.get(k) for k in ('item_id','buyer_id')))
         if job['origin'] == 'auto':
-            valid = (valid and prefs['auto_sync'] and prefs['enabled_at']
-                     and prefs['revision'] == job['revision'] and prefs['mode'] != 'off'
+            valid = (valid and rating_enabled(prefs) and job['created_at'] >= prefs['enabled_at']
+                     and prefs['revision'] == job['revision']
                      and target.get('completed_at') and target['completed_at'] == stored['completed_at']
                      and prefs['enabled_at'] <= target['completed_at'] <= now - prefs['delay'] * 60
                      and (prefs['mode'] != 'buyer_first' or target.get('buyer_rated') is True))
         if not valid:
-            db.execute("UPDATE rating_jobs SET status='skipped',reason='not_eligible',updated_at=? WHERE order_id=? AND status='pending' AND created_at=?",
-                       (now,oid,job['created_at']))
+            reason = 'level_unavailable' if target and target.get('level_selectable') is False else 'not_eligible'
+            db.execute("UPDATE rating_jobs SET status='skipped',reason=?,updated_at=? WHERE order_id=? AND status='pending' AND created_at=?",
+                       (reason,now,oid,job['created_at']))
             return
         # Persist the claim before submitting. A crash must never cause an automatic replay.
         if not db.execute("UPDATE rating_jobs SET status='unknown',reason='unconfirmed',updated_at=? WHERE order_id=? AND status='pending' AND created_at=?",
@@ -192,14 +252,22 @@ async def execute_rating(agent, db, job):
         result = await agent._call_xianyu_api(seller_reader.submit_rating, agent.xianyu, oid, job['level'],
                                                job['text'], bool(job['anonymous']), fatal_auth=False)
     except NotImplementedError:
-        result = 'rejected'
+        result = seller_reader.RatingResult('rejected', 'rating_not_allowed')
     with db:
-        if result == 'confirmed':
-            db.execute("UPDATE trades SET seller_rating='rated',ratings_at=?,observed_at=? WHERE order_id=?", (now,now,oid))
-        if result in ('confirmed','rejected'):
-            db.execute("UPDATE rating_jobs SET status=?,reason='',updated_at=? WHERE order_id=?", (result,now,oid))
-        else:
-            db.execute("UPDATE streams SET requested=?,automatic=0 WHERE source='ratings'", (now,))
+        now = time.time()
+        if result.status in ('confirmed','rejected'):
+            updated = db.execute("""UPDATE rating_jobs SET status=?,reason=?,updated_at=?
+                WHERE order_id=? AND status='unknown' AND created_at=?""",
+                (result.status, result.reason, now, oid, job['created_at']))
+            if not updated.rowcount:
+                return
+            if result.status == 'confirmed':
+                db.execute("UPDATE trades SET seller_rating='rated',ratings_at=?,observed_at=? WHERE order_id=?", (now,now,oid))
+                return
+            if result.reason in ('rating_expired', 'already_rated', 'rating_not_allowed'):
+                db.execute("UPDATE trades SET seller_rating='ineligible',observed_at=? WHERE order_id=? AND seller_rating!='rated'", (now,oid))
+        # Unknown or refused: recheck only by reading, honoring the existing cooldown.
+        db.execute("UPDATE streams SET requested=?,automatic=0 WHERE source='ratings' AND requested=0", (now,))
 
 
 async def tick(agent, db):
@@ -240,7 +308,7 @@ async def tick(agent, db):
         protected = code in PROTECTED_ERRORS
         backoff = PROTECTED_BACKOFF if protected else 180
         if name in METRIC_DAYS:
-            backoff = max(backoff, METRIC_BACKOFF)
+            backoff = max(backoff, METRIC_BACKOFF, interval_seconds(db))
         retry_at = time.time() + backoff
         with db:
             failed = db.execute('UPDATE streams SET requested=0,status=?,retry_at=?,message=? WHERE source=? AND requested=?',

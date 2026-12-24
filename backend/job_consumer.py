@@ -20,6 +20,7 @@ import time
 from collections.abc import Callable
 
 from account_storage import AccountStorage, AccountStorageError
+from catalog_sync import CatalogSyncScheduler, POLL_SECONDS as CATALOG_POLL_SECONDS
 from db import DB
 from update_maintenance import maintenance_active
 from shop_sync import (
@@ -89,6 +90,10 @@ class JobConsumer:
         self.stop_event = threading.Event()
         self.operations_service = operations_service
         self.maintenance_func = maintenance_func
+        self.catalog = CatalogSyncScheduler(
+            self.db, self.storage, self.load_snapshot_func, self._sync_saved,
+            paused=lambda: self.stop_event.is_set() or self._paused_for_update(),
+        )
 
     def _paused_for_update(self) -> bool:
         try:
@@ -295,6 +300,27 @@ class JobConsumer:
         finally:
             coordinator.release(lease)
 
+    def _sync_saved(self, account, normalized, *, connection_lease, refresh_guard=None):
+        """One bounded saved-login path for manual jobs and idle refreshes."""
+        return run_shop_sync_inner(
+            db=self.db,
+            read_secret=lambda uid, name, key: _safe_read(self.storage, uid, name, key),
+            write_secret=lambda uid, name, value, key: _safe_write(self.storage, uid, name, value, key),
+            load_verified_snapshot=self.load_snapshot_func,
+            sync_account_state=lambda uid, code, snapshot=None, account=None: self._account_state(
+                self.db, uid, code, snapshot, account
+            ),
+            user_id=int(account["user_id"]),
+            cookie_header=normalized,
+            replace_cookie=False,
+            account=account,
+            sync_func=self.sync_func,
+            reserve_sync_func=self.reserve_sync_func,
+            lease_owner_prefix="consumer",
+            connection_lease=connection_lease,
+            refresh_guard=refresh_guard,
+        )
+
     def _process(self, row, connection_lease=None) -> str:
         """Process one claimed row and return its terminal action."""
         if self.stop_event.is_set() or self._paused_for_update():
@@ -352,27 +378,7 @@ class JobConsumer:
         )
         heartbeat.start()
         try:
-            run_shop_sync_inner(
-                db=self.db,
-                read_secret=lambda uid, name, key=account_key: _safe_read(
-                    self.storage, uid, name, key
-                ),
-                write_secret=lambda uid, name, value, key=account_key: _safe_write(
-                    self.storage, uid, name, value, key
-                ),
-                load_verified_snapshot=self.load_snapshot_func,
-                sync_account_state=lambda uid, code, snapshot=None, account=None: self._account_state(
-                    self.db, uid, code, snapshot, account
-                ),
-                user_id=user_id,
-                cookie_header=normalized,
-                replace_cookie=False,
-                account=account,
-                sync_func=self.sync_func,
-                reserve_sync_func=self.reserve_sync_func,
-                lease_owner_prefix="consumer",
-                connection_lease=connection_lease,
-            )
+            self._sync_saved(account, normalized, connection_lease=connection_lease)
         except ShopSyncError as error:
             if error.code in {"sync_cooldown", "sync_busy", "risk_cooldown"}:
                 # Local protection is scheduling, not a failed platform call.
@@ -428,15 +434,25 @@ class JobConsumer:
         return len(rows)
 
     def _run_lane(self, kinds) -> None:
+        next_scan = 0.0
         while not self.stop_event.is_set():
+            delay = self.poll_seconds
             try:
                 processed = self.run_once(kinds=kinds)
+                # Never schedule from --once, the operations lane, or ahead
+                # of a ready manual job. Resume claims after each refresh.
+                if not processed and kinds == ("shop_sync",):
+                    now = time.monotonic()
+                    if now >= next_scan:
+                        next_scan = now + CATALOG_POLL_SECONDS
+                        processed = self.catalog.run_due()
+                    delay = min(delay, max(0.0, next_scan - time.monotonic()))
             except (OSError, sqlite3.Error):
                 # A transient store failure must not silently kill a lane.
                 # The existing lease recovers an interrupted claimed job.
                 processed = 0
             if processed == 0:
-                self.stop_event.wait(self.poll_seconds)
+                self.stop_event.wait(delay)
 
     def run_forever(self) -> None:
         ops_lane = threading.Thread(

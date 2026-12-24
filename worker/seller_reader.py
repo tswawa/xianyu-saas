@@ -7,6 +7,7 @@ order facts from the source that supplies them. A missing field is no update.
 
 import re
 from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
 
 from XianyuApis import XianyuApiError
 
@@ -98,14 +99,22 @@ def _permission(item, common):
     if isinstance(actions, list):
         for action in actions:
             action = _object(action)
-            if action.get("name") == "去评价":
-                signals.append(_flag(action.get("disabled", False)) is False
-                               and _flag(action.get("enabled", True)) is True)
-            elif action.get("name") == "查看评价":
+            code, name = action.get('tradeAction'), action.get('name')
+            if code == 'VIEW_RATE' or name == '查看评价':
                 signals.append(None)
+            elif code == 'RATE' or (not code and name == '去评价'):
+                signals.append(_flag(action.get('buttonDisable', False)) is False
+                               and _flag(action.get('disabled', False)) is False
+                               and _flag(action.get('enabled', True)) is True)
+            elif name == '去评价':
+                signals.append(None)  # Never authorize a different operation by its label.
     if False in signals:
         return "ineligible"
     if signals and all(signals):
+        # seller-workbench 0.1.79 RATE opens the level picker only for 5.
+        # Other modes use a fixed -1: never turn a requested grade into that.
+        if 'sellerRateStatus' in common and str(common['sellerRateStatus']) != '5':
+            return 'ineligible'
         return "eligible"
     return "unknown" if signals else None
 
@@ -136,7 +145,7 @@ def _rating_facts(item, common, facts):
             seller_rating = "rated"
         else:
             buyer_rated = True
-    # No verified numeric sellerRateStatus mapping or pending-only query.
+    # A level picker is not proof of permission or a completed review.
     if seller_rating != "rated" and not ambiguous:
         permission = _permission(item, common)
         if permission is None and facts['state'] == 'completed' and facts['refund'] == 'none':
@@ -188,10 +197,12 @@ def _normalize(item, source):
         status = common.get("orderStatus")
         facts["state"] = _STATES.get(status, "unknown") if isinstance(status, str) else "unknown"
         if facts["state"] == "completed":
-            end = common.get("finishTime") if ratings else common.get("endTime") or common.get("confirmTime")
+            end = common.get("finishTime") if ratings else common.get("endTime") or common.get("confirmTime") or common.get('finishTime')
             completed = _timestamp(end)
             if completed is not None and (created is None or completed >= created):
                 facts["completed_at"] = completed
+    if source in ('orders', 'ratings') and 'sellerRateStatus' in common:
+        facts['level_selectable'] = str(common['sellerRateStatus']) == '5'
     if orders:
         permission = _permission(item, common)
         if permission is not None:
@@ -265,6 +276,11 @@ def read_rating_target(api, order_id):
             if rating["state"] != "completed" or rating["refund"] != "none":
                 return None
             permission = order.get('order_permission')
+            # Never infer a selectable rating from the absence of a seller
+            # review. Both live sources must agree when both specify a mode.
+            modes = {row['level_selectable'] for row in (order, rating) if 'level_selectable' in row}
+            if modes != {True}:
+                return {**order, **rating, 'seller_rating':'ineligible', 'level_selectable':False}
             if permission in ('ineligible', 'unknown'):
                 return None
             if rating.pop('permission_missing', False) and permission == 'eligible':
@@ -275,7 +291,32 @@ def read_rating_target(api, order_id):
     return None
 
 
-def submit_rating(api, order_id, level, text, anonymous):
+class RatingResult(NamedTuple):
+    status: str
+    reason: str = ''
+
+
+def _refusal_reason(failure):
+    # The platform may echo user text, IDs, or other private data in errorMsg.
+    # Only fixed local categories may leave this function.
+    message = failure.get('errorMsg') or failure.get('failReason')
+    if not isinstance(message, str):
+        return 'platform_rejected'
+    message = message[:512]
+    for reason, pattern in (
+        ('rating_expired', r'评价(?:时间|有效)?期(?:限)?已?(?:过|结束|届满)|超[出过].{0,8}评价(?:时[间限]|期)|评价(?:时间)?已?(?:超时|过期)|已过评价期'),
+        ('already_rated', r'重复评价|已(?:经)?评价|已评过|已完成评价'),
+        ('feedback_length', r'字数|长度|[至最][少多].{0,5}字|(?:不能少于|不得少于|不少于|不超过).{0,5}字|内容过[短长]|评价内容不能为空'),
+        ('feedback_invalid', r'敏感词|违禁词|违规内容|评价内容.{0,12}(?:违规|不符合|不合法|修改)|内容包含'),
+        ('rating_limited', r'操作频繁|过于频繁|稍后再试|系统繁忙'),
+        ('rating_not_allowed', r'无法评价|不[可允许支持]+评价|不能评价|无评价权限|没有评价权限'),
+    ):
+        if re.search(pattern, message):
+            return reason
+    return 'platform_rejected'
+
+
+def submit_rating(api, order_id, level, text, anonymous) -> RatingResult:
     """Submit once. Only a consistent result for the requested order is final."""
     target = _id(order_id)
     if not target or not isinstance(level, str) or level not in _LEVELS:
@@ -286,13 +327,13 @@ def submit_rating(api, order_id, level, text, anonymous):
     successes = module.get("successOrderIds")
     failures = module.get("failOrderInfos")
     if not isinstance(successes, list) or not isinstance(failures, list):
-        return "unknown"
-    if not successes and len(failures) == 1 and _id(_object(failures[0]).get("orderId")) == target:
-        return "rejected"
+        return RatingResult('unknown', 'unconfirmed')
+    if not successes and len(failures) == 1 and _id(_object(failures[0]).get('orderId')) == target:
+        return RatingResult('rejected', _refusal_reason(failures[0]))
     if (not failures and len(successes) == 1 and _id(successes[0]) == target
-            and _flag(module.get("success")) is True and _flag(data.get("success", True)) is True):
-        return "confirmed"
-    return "unknown"
+            and _flag(module.get('success')) is True and _flag(data.get('success', True)) is True):
+        return RatingResult('confirmed')
+    return RatingResult('unknown', 'unconfirmed')
 
 
 def read_metrics(api, days):

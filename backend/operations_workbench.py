@@ -47,7 +47,7 @@ def _trade_snapshot(run, name, args, now):
             prefs = trade_api._settings(db)
             data = {k: prefs[k] for k in ('auto_sync', 'mode', 'enabled_at', 'delay', 'anonymous', 'level')}
             data['enabled_at'] = _time(data['enabled_at'])
-            data['interval_minutes'] = 15
+            data['interval_minutes'] = prefs['interval_minutes']
             data['streams'] = {k: _source(sources.get(k, {})) for k in VIEWS}
             data['jobs'] = {} if db is None else dict(db.execute('SELECT status, count(*) FROM rating_jobs GROUP BY status'))
             return data, '已查看本店同步进度和自动评价设置'

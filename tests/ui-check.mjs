@@ -296,8 +296,8 @@ const fixtures = {
     { chat_id: "chat-1", item_id: "100001", buyer_label: "买家 · 0001", preview: "付款后会发送完整说明", time: "2026-08-15 15:18", message_count: 2, unread: false, manual_mode: false },
   ],
   orders: [
-    { order_key: "202608150001", status: "delivered", item_id: "DeepSeek 完整教程", quantity: 1, paid_amount: "6.50", delivered_at: "08-15 15:12", created_at: "08-15 15:11" },
-    { order_key: "202608150002", status: "manual_review", item_id: "聊天表情包", quantity: 1, paid_amount: "0.01", delivered_at: "", created_at: "08-15 15:14" },
+    { order_key: "800000000001", status: "delivered", item_id: "DeepSeek 完整教程", quantity: 1, paid_amount: "6.50", delivered_at: "08-15 15:12", created_at: "08-15 15:11" },
+    { order_key: "800000000002", status: "manual_review", item_id: "聊天表情包", quantity: 1, paid_amount: "0.01", delivered_at: "", created_at: "08-15 15:14" },
   ],
   templates: [
     { id: "tpl-1", name: "卡密自动发货模板", description: "感谢购买！系统将自动发送兑换码。", delivery: "account", pool_id: "pool-1", payload: "PRIVATE-CARD-INTRO", price: "", item_ids: overflowTemplateItemIds.concat(["999999"]), enabled: true, item_count: overflowTemplateItemIds.length + 1, payload_set: true },
@@ -1728,6 +1728,12 @@ function createServer() {
         }
         return json(res, { available: true, items });
       }
+      if (apiPath === '/api/bot/live' && req.method === 'GET') {
+        return json(res, { cursor: '', changed: [] });
+      }
+      if (apiPath === '/api/bot/products/revision' && req.method === 'GET') {
+        return json(res, {revision:'', synced_at:'', truncated:false});
+      }
       if (apiPath === "/api/bot/products" && req.method === "GET") {
         const scoped = scopedFixture(req, "products", fixtures.products);
         fixtures.productGetRequests.push(scoped.accountKey);
@@ -2229,7 +2235,7 @@ async function checkOrderManagement(browser, baseUrl) {
   const makeOrder = (index, account = "default") => {
     const group = groups[index % groups.length];
     return { order_key: account + "-same-prefix-long-record-" + String(index).padStart(5, "0"),
-      platform_order_id: String(429175119103700000n + BigInt(index)), item_id: "100001",
+      platform_order_id: String(800000000000000000n + BigInt(index)), item_id: "100001",
       item_title: "数字商品资料 " + index, item_image_url: "", buyer_id: "buyer-" + index,
       chat_id: index === 61 ? "chat-1" : "", conversation_available: index === 61,
       quantity: 1, paid_amount: index === 61 ? "0.00" : index === 60 ? null : "6.50",
@@ -2279,7 +2285,7 @@ async function checkOrderManagement(browser, baseUrl) {
     assert.match(await page.locator("#orderList .orders-shipping-note").innerText(), /避免重复发送/);
     await page.evaluate(() => { window.__orderCopies = []; Object.defineProperty(navigator.clipboard, "writeText", { configurable: true, value: async (text) => window.__orderCopies.push(text) }); });
     await page.locator("#orderList [data-order-copy]").first().click();
-    assert.deepEqual(await page.evaluate(() => window.__orderCopies), ["429175119103700061"]);
+    assert.deepEqual(await page.evaluate(() => window.__orderCopies), ["800000000000000061"]);
     await page.locator("#orderList [data-order-toggle]").first().click();
     await orderRows().nth(6).locator("[data-order-toggle]").first().click();
     assert.deepEqual(await steps.locator(".badge").allTextContents(), ["核验时待发货", "已发送", "已标记"]);
@@ -2304,7 +2310,7 @@ async function checkOrderManagement(browser, baseUrl) {
     await page.click("#ordersReset");
     await settled();
     await page.selectOption("#ordersSearchField", "order_id");
-    await query("429175119103700061");
+    await query("800000000000000061");
     assert.equal(await orderRows().count(), 1);
     await page.locator("#orderList [data-order-chat]:not(:disabled)").first().click();
     await page.waitForSelector('[data-panel="chat"]:not([hidden])');
@@ -2331,12 +2337,12 @@ async function checkOrderManagement(browser, baseUrl) {
     await page.click("#refreshOrders");
     await stalePageRequest;
     await page.selectOption("#ordersShopSelect", "order-second");
-    await page.waitForFunction(() => document.querySelector("#orderList")?.textContent.includes("429175119103700900"));
+    await page.waitForFunction(() => document.querySelector("#orderList")?.textContent.includes("800000000000000900"));
     await page.waitForTimeout(650);
     assert.equal(await page.locator('[data-panel="orders"]').isVisible(), true);
     assert.equal(await page.inputValue("#ordersShopSelect"), "order-second");
     assert.equal(await orderRows().count(), 1);
-    assert.doesNotMatch(await page.locator("#orderList").textContent(), /429175119103700061/);
+    assert.doesNotMatch(await page.locator("#orderList").textContent(), /800000000000000061/);
     fixtures.accountData["order-second"].orders = [];
     await refresh();
     assert.equal(await orderRows().count(), 0);

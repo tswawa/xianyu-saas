@@ -1,11 +1,11 @@
 {
-  "version": "0.5.2",
+  "version": "0.5.3",
   "product_name": "闲鱼多店铺助手",
   "highlights": [
-    {"icon": "package-check", "title": "订单、评价和退款集中管理", "description": "在订单管理中同步交易记录，按需开启每 15 分钟自动同步。自动评价默认关闭。"},
-    {"icon": "message-square-text", "title": "从聊天中整理商品知识", "description": "勾选你介绍商品的聊天记录，AI 会帮你整理要点。确认保存后，客服就能用这些要点回答买家。"},
-    {"icon": "box", "title": "商品操作更直观", "description": "在商品列表里预览改价和上下架。提交前再次核对店铺、权限和商品资料。"},
-    {"icon": "bell", "title": "查看经营数据，及时接收提醒", "description": "在店铺概览查看成交和退款统计。可用 QQ 机器人或企业微信接收新订单、发货异常等提醒。"}
+    {"icon": "package-check", "title": "全店自动同步", "description": "店铺运行时默认每 5 分钟同步一次，关闭网页也能继续。在平台订单页可调整全店周期。"},
+    {"icon": "message-square-text", "title": "新商品咨询自动补查", "description": "先收到消息时会提前核对商品归属，确认是本店咨询后自动显示。重连后尝试补查近期会话。"},
+    {"icon": "box", "title": "工作台局部更新", "description": "商品、会话和交易有变化时自动更新对应内容，保留正在编辑的回复和商品知识草稿。"},
+    {"icon": "bell", "title": "评价状态更清楚", "description": "交易详情区分手动和自动评价，显示可识别的失败原因。平台明确拒绝后不再重复提交。"}
   ],
   "community": {
     "group_name": "电子商务交流群",

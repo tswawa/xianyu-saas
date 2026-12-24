@@ -23,8 +23,8 @@ MTOP_HOST = "https://h5api.m.goofish.com"
 PROFILE_API = "mtop.taobao.idlemessage.pc.loginuser.get"
 PRODUCTS_API = "mtop.idle.web.xyh.item.list"
 PAGE_SIZE = 20
-MAX_ITEMS = 100
-MAX_PAGES = 5
+MAX_ITEMS = 500  # Same bound as the workbench catalog.
+MAX_PAGES = MAX_ITEMS // PAGE_SIZE
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 REQUEST_TIMEOUT = max(3, min(int(os.environ.get("SAAS_SHOP_SYNC_REQUEST_TIMEOUT_SECONDS", "8")), 15))
 REQUEST_INTERVAL = max(0.2, min(float(os.environ.get("SAAS_SHOP_SYNC_REQUEST_INTERVAL_SECONDS", "0.5")), 5.0))
@@ -869,22 +869,23 @@ def sync_shop(cookie_header: str, request_func=None) -> dict:
                 candidates.append(data["topItem"])
             if isinstance(data.get("cardList"), list):
                 candidates.extend(data["cardList"])
-            for candidate in candidates:
+            for position, candidate in enumerate(candidates):
                 card = candidate.get("cardData", candidate) if isinstance(candidate, dict) else None
                 product = extract_product(card, synced_at)
                 if product and product["id"] not in seen:
                     seen.add(product["id"])
                     items.append(product)
                     if len(items) >= MAX_ITEMS:
+                        truncated = position + 1 < len(candidates)
                         break
 
             next_page = data.get("nextPage")
             has_next = next_page is True or next_page == 1 or (
                 isinstance(next_page, str) and next_page.strip().lower() in {"1", "true", "yes"}
             )
-            if not has_next or len(items) == before:
+            if not has_next:
                 break
-            if page == MAX_PAGES or len(items) >= MAX_ITEMS:
+            if len(items) == before or page == MAX_PAGES or len(items) >= MAX_ITEMS:
                 truncated = True
                 break
             page += 1

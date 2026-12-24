@@ -55,7 +55,8 @@ def check_delivery_layout(page):
     page.locator('#toastRegion').get_by_text('设置已保存').wait_for(state='hidden')
     panel.locator('.ad-copy summary').click()
     targets = panel.locator('.ad-targets')
-    assert targets.locator('label').count() == 4
+    assert targets.locator('label').count() == 5
+    assert '自动出现的新商品' in targets.inner_text()
     for width, height in [(2550, 1346), (1700, 897), (1366, 768), (768, 960), (390, 844), (320, 640)]:
         page.set_viewport_size({'width': width, 'height': height})
         page.wait_for_timeout(120)
@@ -72,7 +73,7 @@ def check_delivery_layout(page):
             overflow: fitting.some(c => c.scrollWidth > c.clientWidth + 1) || document.documentElement.scrollWidth > innerWidth + 1
           };
         }''')
-        assert geometry['count'] == 6 and all(s == [16, 16] for s in geometry['sizes']), (width, geometry)
+        assert geometry['count'] == 7 and all(s == [16, 16] for s in geometry['sizes']), (width, geometry)
         assert not any(geometry[k] for k in ('narrow', 'wrapped', 'overflow')), (width, geometry)
         if os.getenv('SAAS_DELIVERY_PREVIEWS') and width in (1700, 390):
             panel.screenshot(path=str(Path(os.environ['SAAS_DELIVERY_PREVIEWS']) / f'delivery-{width}.png'))
@@ -93,15 +94,46 @@ def check_delivery_layout(page):
     assert panel.locator('.ad-rule').count() == 1
 
 
+def check_live_chat(page, view, uid, storage):
+    """A buyer speaks before the catalog arrives. No page reload or second push."""
+    from context_manager import ChatContextManager
+    context = ChatContextManager(db_path=str(storage.account_dir(uid, 'default') / 'chat_history.db'))
+    snapshot = json.loads(storage.read_text(uid, 'default', 'shop_snapshot.json'))
+    assert context.add_message_by_chat('8001', '9001', '101', 'user', '原有会话', source_id='live-1')
+    view('chat')
+    page.locator('#chatMessages').get_by_text('原有会话', exact=True).wait_for()
+    reply = page.locator('#manualReplyInput')
+    reply.fill('还在编辑的回复')
+    time_origin = page.evaluate('performance.timeOrigin')
+    with page.expect_response(lambda r: '/api/bot/conversations?' in r.url and r.ok) as pending:
+        context.set_customer_conversation_scope('8002', '303', snapshot['account_ref'], 'unknown')
+        assert context.add_message_by_chat('8002', '9002', '303', 'user', '新商品的首条咨询', source_id='live-2')
+    assert '8002' not in {row['chat_id'] for row in pending.value.json()['conversations']}
+    snapshot['products'].append({'id':'303', 'title':'自动出现的新商品', 'price':'9.00', 'status':'在售', 'source':'cookie'})
+    with page.expect_response(lambda r: '/api/bot/live?' in r.url and r.ok) as changed:
+        storage.write_text(uid, 'default', 'shop_snapshot.json', json.dumps(snapshot))
+    assert {'catalog','inbox'} <= set(changed.value.json()['changed'])
+    new_chat = page.locator('#conversationItems [data-chat-id="8002"]')
+    new_chat.wait_for()
+    assert '原有会话' in page.locator('#chatMessages').inner_text()
+    assert reply.input_value() == '还在编辑的回复'
+    reply.fill('')
+    new_chat.click()
+    page.locator('#chatMessages').get_by_text('新商品的首条咨询', exact=True).wait_for()
+    page.locator('#chatPinnedProductTitle').filter(has_text='自动出现的新商品').wait_for()
+    assert page.evaluate('performance.timeOrigin') == time_origin
+    view('home')
+
+
 def check_chat(page, view):
     # Fixed local conversations exercise the same shell and controls as the live inbox.
     chats = [{'chat_id': str(i), 'buyer_label': '买家 · ' + name, 'item_id': '101', 'preview': last,
               'time': '2026-12-19 11:11:00', 'needs_human': i == 2, 'unread_count': int(i == 3)}
-             for i, (name, last) in enumerate([('阿树同学', '收到，谢谢！'), ('春日小店', '我想了解一下使用方法'),
-                                               ('一只快乐的小猫', '支持多店管理吗？'), ('云朵', '可以发一张截图吗')])]
+             for i, (name, last) in enumerate([('样例甲号', '收到，谢谢！'), ('样例乙号', '请问测试套装包含几件'),
+                                               ('模拟长昵称丙号', '星球模型有几种？'), ('丁号', '我想试试演示套装')])]
     messages = [{'role':role, 'content':text, 'time':f'2026-12-19 11:{minute:02}:00'} for role,text,minute in [
-        ('user','你好，这个能管理几个店铺？',1), ('assistant','可以连接多个店铺，每家店铺可以单独设置回复。',2),
-        ('user','那买家提到的商品在哪里看？',8), ('assistant','在对话上方可以看到商品名称和售价。切换会话后，商品信息也会跟着切换。',9),
+        ('user','你好，能介绍一下演示店铺？',1), ('assistant','这是虚构模型小店，这里展示不同的星球纸模型。',2),
+        ('user','这套星球模型有多少种颜色？',8), ('assistant','演示套装含有红黄蓝三种不同的配色。仅用于测试，可在样例页面查看配色。',9),
         ('user','收到，谢谢！',11)]]
     def mock(route):
         path = urlsplit(route.request.url)
@@ -117,7 +149,7 @@ def check_chat(page, view):
     page.route('**/api/bot/**', mock)
     view('chat')
     page.locator('#chatMessages .message-row').last.wait_for()
-    assert page.locator('#chatBuyerName').inner_text() == '阿树同学'
+    assert page.locator('#chatBuyerName').inner_text() == '样例甲号'
     assert page.get_by_role('button', name='整理知识').is_visible()
     assert page.locator('#chatMessageSearch').is_hidden()
     assert page.locator('#chatMessages .message-stamp').count() == 2
@@ -132,6 +164,8 @@ def check_chat(page, view):
             page.locator('.sidebar').evaluate('async node => { await Promise.all(node.getAnimations().map(a => a.finished)); }')
             bounds = page.locator('.sidebar').bounding_box()
             assert bounds is None or bounds['x'] + bounds['width'] <= 1, bounds
+            if page.locator('#chatBack').is_visible():
+                page.locator('#chatBack').click()
             page.locator('#conversationItems [data-chat-id="0"]').click()
             assert page.locator('#conversationItems').is_hidden()
             assert page.locator('#chatBack').is_visible()
@@ -163,11 +197,13 @@ def test_ui(base, auth):
             res = page.request.post(base + '/xianyu-saas/api/auth/' + path, data=auth,
                                     headers={'X-SaaS-Browser-Intent': 'browser-write', 'Origin': base})
             assert res.ok, res.status
-        seed()
-        page.goto(base + '/xianyu-saas/', wait_until='networkidle')
+        uid, storage = seed()
+        page.goto(base + '/xianyu-saas/', wait_until='domcontentloaded')
+        page.locator('#workspace:not([hidden])').wait_for()
+        page.locator('#homeBusiness').get_by_text('¥0.10', exact=True).first.wait_for()
         if page.locator('#releaseNoticeDialog[open]').count():
             page.locator('#acknowledgeReleaseNotice').click()
-        page.locator('#workspace:not([hidden])').wait_for()
+            page.locator('#releaseNoticeDialog[open]').wait_for(state='hidden')
         def view(name):
             page.locator(f'[data-view="{name}"]').first.evaluate('el=>el.click()')
             page.locator(f'[data-panel="{name}"]:visible').wait_for()
@@ -184,6 +220,7 @@ def test_ui(base, auth):
         business.locator('summary').first.click()
         assert '=1+2' in business.inner_text()
         assert page.locator('.overview-trend-card').is_hidden()
+        check_live_chat(page, view, uid, storage)
         chat_mock = check_chat(page, view)
         for width in (1700, 1366, 768, 390, 320):
             page.set_viewport_size({'width': width, 'height': 844})
@@ -211,7 +248,7 @@ def test_ui(base, auth):
         page.locator('#opsPromptInput').fill('')
         view('orders')
         view('trades')
-        page.get_by_text('90071992547409939', exact=True).first.wait_for()
+        page.get_by_text('70000000000000001', exact=True).first.wait_for()
         assert page.locator('#tradeRoot tbody tr').count() == 2
         assert not page.locator('#tradeRoot img').count()
         page.locator('#tradeRoot [data-trade="detail-0"]').click()
@@ -220,7 +257,7 @@ def test_ui(base, auth):
         with page.expect_download() as event:
             page.locator('#tradeRoot [data-trade="export"]').click()
         csv = event.value.path().read_text(encoding='utf-8-sig')
-        assert '90071992547409939' in csv and "'=1+2" in csv
+        assert '70000000000000001' in csv and "'=1+2" in csv
         view('ratings')
         page.locator('#ratingRoot [data-filter="eligible"]').click()
         page.locator('#ratingRoot [data-trade="rate-0"]').click()
@@ -287,17 +324,17 @@ def seed():
     app.db.update_shop_account(uid,account_ref=ref,status='ready',last_error_code='')
     storage.write_text(uid,'default','cookies.txt','unb=123123123; _m_h5_tk=fixture_test')
     storage.write_text(uid,'default','shop_snapshot.json',json.dumps({'version':1,'account_ref':ref,
-        'nickname':'离线店铺','synced_at':'2026-01-01T15:00:00+08:00','products':[
-            {'id':'101','title':'闲鱼智能化运维客服系统','price':'8.50','status':'在售','source':'cookie'},
-            *[{'id':str(1100861265201+i),'title':title,'price':'8.50','status':'在售','source':'cookie'}
-              for i,title in enumerate(['闲鱼智能化运维客服系统', '微信公众平台AI自动化工作台自动搜集发布',
-                                        '校园任务管理系统附带演示视频', '多店铺运营工作台 · '+'DemoName'*6])]]}))
+        'nickname':'虚构店铺','synced_at':'2026-01-01T15:00:00+08:00','products':[
+            {'id':'101','title':'虚构星球纸模型测试套装','price':'8.50','status':'在售','source':'cookie'},
+            *[{'id':str(8000000000001+i),'title':title,'price':'8.50','status':'在售','source':'cookie'}
+              for i,title in enumerate(['虚构星球纸模型测试套装', '模拟星图工坊AI配色练习虚构图集测试专用',
+                                        '虚构云朵观测站纸模型演示套装', '演示店铺超长标题 · '+'DemoName'*6])]]}))
     app.fulfillment_config.write_products(uid, 'default', {'version': 1, 'types': [
-        {'id':'fixed','name':'闲鱼智能化运维客服系统','delivery':'material','payload':'离线测试','item_ids':['101']}],
+        {'id':'fixed','name':'虚构星球纸模型测试套装','delivery':'material','payload':'离线测试','item_ids':['101']}],
         'advanced_delivery': {'101': {'match':'all','enabled':True,'rules':[
             {'sku':'','delivery':'template','template_id':'fixed'}]}}}, edit_advanced=True)
     now=time.time()
-    rows = [{'order_id':'90071992547409939','title':'=1+2','amount':'0.10','quantity':1,'item_id':'101','buyer_id':'9901',
+    rows = [{'order_id':'70000000000000001','title':'=1+2','amount':'0.10','quantity':1,'item_id':'101','buyer_id':'9901',
              'state':'completed','created_at':now-90,'completed_at':now-1,'seller_rating':'eligible','refund':'none'},
             {'order_id':'22','title':'<img src=x>','item_id':'101','state':'shipped','created_at':now-150,'refund':'active'}]
     with trade_api._database(uid,'default',write=True) as db:
@@ -306,6 +343,7 @@ def seed():
         trade_sync.save_fact(db,'ratings',rows[0],now)
         trade_sync.save_fact(db,'refunds',rows[1],now)
         db.execute("UPDATE streams SET status='ok',last_success=?", (now,))
+    return uid, storage
 
 
 def main():

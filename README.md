@@ -116,7 +116,8 @@ AI 客服与规则客服分别控制启停。规则开启时先匹配关键词�
 - 按处理中、已发送、待人工、待重试等状态筛选。
 - 订单详情分别展示核验时的订单状态、资料发送和平台发货标记。资料已发送但平台标记未确认时，请先到闲鱼核对，避免重复发货。
 - 从订单跳转到关联买家会话，继续处理咨询或售后问题。
-- 在「平台订单」「评价管理」或「退款管理」打开「自动同步」，店铺运行时每 15 分钟更新一次订单、评价和退款。手动同步、筛选和导出 CSV 仍可使用。
+- 店铺运行时，商品、近期会话、订单、评价、退款和可用的流量数据共用一个同步周期，关闭浏览器也会执行。在「平台订单」等页面修改「本店自动同步」时间，默认 5 分钟，可设为 5～1440 分钟。
+- 新咨询通过长连接接收，不用等下一轮同步。暂时认不出商品时会提前核对；确认是本店的咨询后，工作台自动更新，不需要刷新网页。补查的历史消息只供查看，不会自动回复或触发发货。
 - 在「评价管理」保存评价模板、设置匿名选项及延迟，支持逐笔确认和按条件自动评价。自动评价默认关闭。
 - 在「退款管理」查看已取得的退款状态和金额，资金操作请回到闲鱼处理。
 
@@ -128,7 +129,7 @@ AI 客服与规则客服分别控制启停。规则开启时先匹配关键词�
 
 ### 智能运维（店铺助手）
 
-进入「智能运维 Agent」，可以直接问「近 7 天卖得怎么样」「哪些订单待评价」「自动同步开了吗」。点击示例只会填入问题，发送后才会查询。
+进入「智能运维 Agent」，可以直接问「近 7 天卖得怎么样」「哪些订单待评价」「本店多久同步一次」。点击示例只会填入问题，发送后才会查询。
 
 - 查看本店已同步的订单、评价、退款、成交额和商品销量，检查同步情况与自动评价状态。
 - 统计待人工会话、存储用量和可清理的日志，检查通知渠道及发送结果。
@@ -158,14 +159,14 @@ AI 客服与规则客服分别控制启停。规则开启时先匹配关键词�
 
 ## 安装
 
-当前版本为 **[0.5.2](https://github.com/tswawa/xianyu-saas/releases/tag/v0.5.2)**。已接入内置更新器的 Docker 和 Ubuntu 用户可以点击工作台版本号检查更新。Windows 用户先退出托盘程序，再解压新版启动包。升级前请备份数据目录、配置和模型主密钥。
+当前版本为 **[0.5.3](https://github.com/tswawa/xianyu-saas/releases/tag/v0.5.3)**。已接入内置更新器的 Docker 和 Ubuntu 用户可以点击工作台版本号检查更新。Windows 用户先退出托盘程序，再解压新版启动包。升级前请备份数据目录、配置和模型主密钥。
 
 | 部署方式 | 下载 |
 | --- | --- |
-| Docker（推荐） | [源码安装包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.2/xianyu-saas-0.5.2-source.zip) |
-| Ubuntu x86_64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.2/xianyu-saas-0.5.2-linux-x86_64) |
-| Ubuntu ARM64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.2/xianyu-saas-0.5.2-linux-aarch64) |
-| Windows x64（本机独立版） | [Windows 启动包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.2/xianyu-saas-0.5.2-windows-x86_64.zip) |
+| Docker（推荐） | [源码安装包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.3/xianyu-saas-0.5.3-source.zip) |
+| Ubuntu x86_64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.3/xianyu-saas-0.5.3-linux-x86_64) |
+| Ubuntu ARM64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.3/xianyu-saas-0.5.3-linux-aarch64) |
+| Windows x64（本机独立版） | [Windows 启动包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.3/xianyu-saas-0.5.3-windows-x86_64.zip) |
 
 安装请使用上表文件。其他清单与签名由程序处理；GitHub 自动生成的 “Source code” 归档不是这里的源码安装包。
 
@@ -178,7 +179,7 @@ AI 客服与规则客服分别控制启停。规则开启时先匹配关键词�
 需要 Linux Docker Engine 与 Compose 插件。Windows 用户请先启动 Docker Desktop，再在 WSL2 的 Linux 文件系统中运行以下命令。
 
 ```bash
-VERSION=0.5.2
+VERSION=0.5.3
 curl -fLO "https://github.com/tswawa/xianyu-saas/releases/download/v${VERSION}/xianyu-saas-${VERSION}-source.zip"
 unzip -q "xianyu-saas-${VERSION}-source.zip"
 cd "xianyu-saas-${VERSION}"
@@ -194,7 +195,7 @@ Docker 默认仅映射本机端口。远程访问、域名与 HTTPS 配置见[�
 支持 Ubuntu 22.04、24.04 和 Debian 12，需要 systemd。根据处理器架构选择 `x86_64` 或 `aarch64`。
 
 ```bash
-VERSION=0.5.2
+VERSION=0.5.3
 ARCH=x86_64  # ARM64 改为 aarch64
 curl -fLO "https://github.com/tswawa/xianyu-saas/releases/download/v${VERSION}/xianyu-saas-${VERSION}-linux-${ARCH}"
 chmod +x "xianyu-saas-${VERSION}-linux-${ARCH}"

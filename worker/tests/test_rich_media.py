@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 import sqlite3
 import tempfile
 import unittest
@@ -114,7 +115,7 @@ class RichMediaChatTextTests(unittest.TestCase):
                     media=[{"type": "audio", "url": "", "label": "[音频]"}],
                 )
             )
-            with sqlite3.connect(manager.db_path) as connection:
+            with closing(sqlite3.connect(manager.db_path)) as connection:
                 row = connection.execute(
                     "SELECT content_type, media_json FROM messages WHERE source_id = ?",
                     ("source-audio",),
@@ -125,7 +126,7 @@ class RichMediaChatTextTests(unittest.TestCase):
     def test_legacy_database_migrates_and_persists_media(self):
         with tempfile.TemporaryDirectory() as directory:
             db_path = str(Path(directory) / "chat_history.db")
-            with sqlite3.connect(db_path) as connection:
+            with closing(sqlite3.connect(db_path)) as connection:
                 connection.execute(
                     """CREATE TABLE messages(
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -147,13 +148,14 @@ class RichMediaChatTextTests(unittest.TestCase):
                     media=[{"type": "image", "url": "https://cdn.example/image.jpg"}],
                 )
             )
-            with sqlite3.connect(db_path) as connection:
+            with closing(sqlite3.connect(db_path)) as connection:
                 columns = {row[1] for row in connection.execute("PRAGMA table_info(messages)")}
                 row = connection.execute(
                     "SELECT content_type, media_json FROM messages WHERE source_id = ?",
                     ("source-image",),
                 ).fetchone()
             self.assertIn("content_type", columns)
+            self.assertIn("platform_ref", columns)
             self.assertIn("media_json", columns)
             self.assertEqual(row[0], "image")
             self.assertEqual(json.loads(row[1])[0]["url"], "https://cdn.example/image.jpg")

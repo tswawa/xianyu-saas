@@ -59,7 +59,7 @@ class WorkbenchTools(unittest.TestCase):
             db.execute("UPDATE streams SET status='ok',last_success=?,seen=1", (f.now,))
             db.execute('''INSERT INTO trades(order_id,item_id,title,buyer_id,amount,quantity,state,seller_rating,
                 refund,completed_at,observed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
-                ('9007199254741234', '101', '测试商品', 'PRIVATE_BUYER', '3.00', 2, 'completed', 'eligible', 'active', f.now-1, f.now))
+                ('7000000000001234', '101', '测试商品', 'PRIVATE_BUYER', '3.00', 2, 'completed', 'eligible', 'active', f.now-1, f.now))
         with f.db.con:
             f.db.con.execute('INSERT INTO notification_settings VALUES(1,11,1,1,?,?,?)',
                 ('{"channels":["qq"],"events":["refund"]}', '{"qq":"PRIVATE_KEY"}', '{}'))
@@ -94,7 +94,7 @@ class WorkbenchTools(unittest.TestCase):
         self.assertEqual(responses['delivery_audit']['counts'], {'enabled':2})
         self.assertEqual(responses['storage_usage']['sizes']['logs'], len('PRIVATE_LOG'))
         self.assertEqual(responses['inbox_summary']['messages'], 0)
-        self.assertNotRegex(json.dumps(responses), 'PRIVATE_|9007199254741234|NEVER_|fixture_1|PAN_SECRET|原始资料')
+        self.assertNotRegex(json.dumps(responses), 'PRIVATE_|7000000000001234|NEVER_|fixture_1|PAN_SECRET|原始资料')
         self.assertEqual(f.files(), before)
 
     def test_no_cross_shop_or_unrequested_mutations(self):

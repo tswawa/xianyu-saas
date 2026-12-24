@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 import os
 import sqlite3
@@ -14,6 +15,13 @@ def write_json(path, payload):
 
 
 class MigrationTests(unittest.TestCase):
+    def assert_private(self, path):
+        if os.name == 'nt':
+            from windows_runtime import private_file
+            self.assertTrue(private_file(path), path.name)
+        else:
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
     def make_source(self, root):
         source = Path(root) / "legacy"
         (source / "data").mkdir(parents=True)
@@ -28,7 +36,7 @@ class MigrationTests(unittest.TestCase):
             source / "pan_links.json",
             {"links": [{"url": "https://example.invalid", "code": "ABCD"}]},
         )
-        with sqlite3.connect(source / "data" / "chat_history.db") as conn:
+        with closing(sqlite3.connect(source / "data" / "chat_history.db")) as conn, conn:
             conn.execute(
                 """
                 CREATE TABLE messages (
@@ -58,7 +66,11 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(summary["chat_messages"], 1)
             self.assertEqual(summary["inventory"]["redeem"]["legacy_used"], 1)
             self.assertEqual(summary["inventory"]["redeem"]["available"], 1)
-            self.assertEqual(os.stat(destination).st_mode & 0o777, 0o700)
+            if os.name == 'nt':
+                from windows_runtime import is_reparse
+                self.assertFalse(is_reparse(destination.lstat()))
+            else:
+                self.assertEqual(os.stat(destination).st_mode & 0o777, 0o700)
             for name in (
                 "redeem_codes.json",
                 "pan_links.json",
@@ -66,13 +78,14 @@ class MigrationTests(unittest.TestCase):
                 "delivery_state.db",
             ):
                 with self.subTest(name=name):
-                    self.assertEqual(os.stat(destination / name).st_mode & 0o777, 0o600)
+                    self.assert_private(destination / name)
 
-            with sqlite3.connect(destination / "chat_history.db") as conn:
+            with closing(sqlite3.connect(destination / "chat_history.db")) as conn:
                 columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
                 self.assertIn("source_id", columns)
+                self.assertIn("platform_ref", columns)
                 self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
-            with sqlite3.connect(destination / "delivery_state.db") as conn:
+            with closing(sqlite3.connect(destination / "delivery_state.db")) as conn:
                 self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
                 self.assertIsNone(conn.execute("PRAGMA foreign_key_check").fetchone())
 
@@ -101,7 +114,7 @@ class MigrationTests(unittest.TestCase):
 
             quarantine = destination / "legacy_delivery_ledger.json"
             self.assertTrue(quarantine.is_file())
-            self.assertEqual(os.stat(quarantine).st_mode & 0o777, 0o600)
+            self.assert_private(quarantine)
             payload = json.loads(quarantine.read_text(encoding="utf-8"))
             self.assertEqual(payload["status"], "quarantined")
             self.assertEqual(payload["reason"], "automatic_delivery_disabled")

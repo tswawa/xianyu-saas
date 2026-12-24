@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from loguru import logger
 from dotenv import load_dotenv
 import trade_sync
+from inbox_sync import InboxSync
 from XianyuApis import XianyuApis, XianyuApiError, XianyuAuthenticationError
 from auth_state import AuthStateStore
 from platform_profile import DINGTALK_REGISTRATION_UA, websocket_headers
@@ -700,6 +701,8 @@ class XianyuLive:
         self.max_message_tasks = read_number_env(
             "MAX_MESSAGE_TASKS", 100, 1, 10_000, integer=True
         )
+        self._catalog_hint_at = 0.0
+        self._scope_backoff_until = 0.0
         self.inbound_retry_interval = read_number_env(
             "INBOUND_RETRY_INTERVAL", 5, 1, 3600
         )
@@ -772,6 +775,7 @@ class XianyuLive:
         self.registration_mid = None
         # 无历史会话补发：按请求 mid 关联 SingleChatConversation/create 响应。
         self.pending_conversation_requests = {}
+        self.inbox_sync = InboxSync(self)
         self.conversation_create_timeout = read_number_env(
             "CONVERSATION_CREATE_TIMEOUT", 8, 1, 60
         )
@@ -3862,6 +3866,17 @@ class XianyuLive:
             ][:200]:
                 self._item_info_failure_until.pop(key, None)
 
+    def _hint_new_listing(self, account_ref, now):
+        # Coalesce messages across all missing listings for this shop. The
+        # consumer independently validates the identity, watermark and cooldown.
+        if now < self._scope_backoff_until or 0 <= now - self._catalog_hint_at < 60:
+            return
+        try:
+            self.auth_storage.request_catalog_refresh(account_ref, now)
+            self._catalog_hint_at = now
+        except OSError:
+            logger.warning('商品同步提示写入失败，等待定时同步')
+
     async def _customer_conversation_scope(self, chat_id, item_id):
         """Authorize customer service from account-owned listings or platform role."""
         if not item_id:
@@ -3869,6 +3884,9 @@ class XianyuLive:
         account_ref = hashlib.sha256(str(self.myid).encode("utf-8")).hexdigest()[:16]
         now = time.time()
         scope = "unknown"
+        cached = self.context_manager.get_customer_conversation_scope(chat_id, item_id, account_ref)
+        if cached and cached['scope'] == 'foreign':
+            return 'foreign'
         try:
             snapshot = load_private_json_file(
                 os.path.join(self.state_dir, "shop_snapshot.json"), dict,
@@ -3886,13 +3904,12 @@ class XianyuLive:
         ):
             scope = "owned"
         else:
-            cached = self.context_manager.get_customer_conversation_scope(
-                chat_id, item_id, account_ref,
-            )
             if cached:
                 ttl = 30 if cached["scope"] == "unknown" else 300
                 if 0 <= now - cached["checked_at"] < ttl:
                     return cached["scope"]
+            if now < self._scope_backoff_until:
+                return 'unknown'
             try:
                 response = await self._call_xianyu_api(
                     self.xianyu.get_message_head_info, chat_id, item_id, fatal_auth=False,
@@ -3906,7 +3923,11 @@ class XianyuLive:
                     if seller is not None:
                         scope = "owned" if seller else "foreign"
             except Exception as exc:
+                if getattr(exc, 'code', '') in {'risk_control', 'verification_required', 'session_expired', 'account_restricted'}:
+                    self._scope_backoff_until = now + 1800
                 logger.warning("会话身份暂未确认 chat={} error={}", stable_ref(chat_id), type(exc).__name__)
+            if scope != 'foreign' and self._bounded_item_id(item_id) and snapshot.get('account_ref') == account_ref:
+                self._hint_new_listing(account_ref, now)
         self.context_manager.set_customer_conversation_scope(
             chat_id, item_id, account_ref, scope, checked_at=now,
         )
@@ -4449,11 +4470,8 @@ class XianyuLive:
                 self._log_rich_media_structure(chat_raw, details)
             return
         chat_id = chat_raw[: -len("@goofish")]
-        item_id = self._extract_item_id(details, url_info)
-        if not item_id:
-            item_id = self._bounded_item_id(
-                self.context_manager.latest_item_id_by_chat(chat_id)
-            )
+        pushed_item = self._extract_item_id(details, url_info)
+        item_id = pushed_item or self._bounded_item_id(self.context_manager.latest_item_id_by_chat(chat_id))
         if (
             not chat_id
             or len(chat_id) > 256
@@ -4478,6 +4496,21 @@ class XianyuLive:
                 )
             except Exception as exc:
                 logger.warning("会话昵称保存失败 chat={} error={}", stable_ref(chat_id), type(exc).__name__)
+        # An IM conversation includes both participants and its listing's seller.
+        # Consult it when the chat header omits seller or the push omits itemId.
+        if not item_id:
+            identified = await self.inbox_sync.identify(chat_id, sender_id, '')
+            if identified:
+                if not identified.owned:
+                    self.context_manager.set_customer_conversation_scope(
+                        chat_id, identified.item, self.inbox_sync.ref, 'foreign')
+                    item_id = identified.item
+                elif self.context_manager.confirm_inbox_item(
+                        chat_id, identified.item, self.inbox_sync.ref, identified.peer):
+                    item_id = identified.item
+        platform_id = self._platform_message_id(message)
+        platform_ref = self.context_manager.inbox_reference(
+            chat_id, self.inbox_sync.ref, platform_id) if platform_id else None
         original_content = content
         source_content = original_content
         if media:
@@ -4500,14 +4533,23 @@ class XianyuLive:
             )
         else:
             source_id = self._resolve_chat_source_id(
-                chat_id,
-                sender_id,
-                create_time,
-                source_content,
-                item_id,
-                source_nonce=source_nonce,
+                chat_id, sender_id, create_time, source_content, item_id, source_nonce=source_nonce,
             )
+            if not pushed_item and item_id:
+                # A first delivery without an item was stored under its original
+                # key. A later verified binding must not create a second message.
+                unbound = self._chat_source_id(chat_id, sender_id, create_time, source_content, '', source_nonce)
+                previous = self.context_manager.get_source_message(unbound)
+                if previous and previous.get('item_id') == item_id:
+                    source_id = unbound
         scope = await self._customer_conversation_scope(chat_id, item_id)
+        if scope == 'unknown' and item_id:
+            identified = await self.inbox_sync.identify(chat_id, sender_id, item_id)
+            if identified:
+                scope = 'owned' if identified.owned else 'foreign'
+                self.context_manager.set_customer_conversation_scope(chat_id, item_id, self.inbox_sync.ref, scope)
+        if platform_ref and self.context_manager.has_history_message(chat_id, platform_ref):
+            return
         if scope == "foreign":
             # Keep the current item context even for shopping conversations.
             # Later platform messages may omit itemId; they must not fall back
@@ -4533,6 +4575,7 @@ class XianyuLive:
                         source_id=source_id,
                         content_type=content_type,
                         media=media,
+                        platform_ref=platform_ref,
                     )
                     logger.info(
                         "过期买家消息仅入库不回复 chat={} age_s={}",
@@ -4576,6 +4619,7 @@ class XianyuLive:
                 source_id=source_id,
                 content_type=content_type,
                 media=media,
+                platform_ref=platform_ref,
             )
             if not inserted:
                 # A process may stop after the context commit but before the
@@ -4610,14 +4654,14 @@ class XianyuLive:
         async with self._keyed_lock(
             self.chat_locks, self.chat_lock_users, chat_id
         ):
-            await self._process_buyer_chat(
+            return await self._process_buyer_chat(
                 chat_id, sender_id, item_id, content, source_id,
-                media=media, content_type=content_type,
+                media=media, content_type=content_type, platform_ref=platform_ref,
             )
 
     async def _process_buyer_chat(
         self, chat_id, sender_id, item_id, content, source_id,
-        media=None, content_type="text",
+        media=None, content_type="text", platform_ref=None,
     ):
         self._refresh_runtime_config()
         assistant_source = f"assistant:{source_id}"
@@ -4628,6 +4672,8 @@ class XianyuLive:
                 self.context_manager.cancel_assistant_reply(assistant_source)
                 self._delete_assistant_draft_provenance(assistant_source)
             return
+        if platform_ref and self.context_manager.has_history_message(chat_id, platform_ref):
+            return
         inserted = self.context_manager.add_message_by_chat(
             chat_id,
             sender_id,
@@ -4637,6 +4683,7 @@ class XianyuLive:
             source_id=source_id,
             content_type=content_type,
             media=media,
+            platform_ref=platform_ref,
         )
         if not inserted:
             user_record = self.context_manager.get_source_message(source_id)
@@ -4664,8 +4711,9 @@ class XianyuLive:
             if pending and pending.get("role") == "assistant_pending":
                 self.context_manager.cancel_assistant_reply(assistant_source)
                 self._delete_assistant_draft_provenance(assistant_source)
-            logger.info("尚未确认本店卖家身份，跳过自动回复 chat={}", stable_ref(chat_id))
-            return
+            if inserted:
+                logger.info("会话已保存，等待确认商品归属 chat={}", stable_ref(chat_id))
+            return 'awaiting_listing'
 
         draft = self.context_manager.get_source_message(assistant_source)
         if draft is not None and draft.get("role") in {
@@ -4751,6 +4799,9 @@ class XianyuLive:
             else:
                 record_no_reply(reason)
 
+        if not inserted and self.context_manager.inquiry_superseded(chat_id, source_id):
+            suppress_reply('conversation_updated')
+            return
         suppression_reason = self.automatic_reply_suppression_reason(chat_id)
         if suppression_reason:
             suppress_reply(suppression_reason)
@@ -4984,6 +5035,8 @@ class XianyuLive:
         async def verify_automatic_reply_before_attempt():
             if await self._customer_conversation_scope(chat_id, item_id) != "owned":
                 raise AutomationReplySuppressed("not_verified_seller")
+            if self.context_manager.inquiry_superseded(chat_id, source_id):
+                raise AutomationReplySuppressed('conversation_updated')
             reason = self.automatic_reply_suppression_reason(chat_id)
             if reason:
                 raise AutomationReplySuppressed(reason)
@@ -5167,7 +5220,13 @@ class XianyuLive:
                     outcome = await self._handle_decoded_message(
                         payload, inbound_event_key=event.key
                     )
-                    if outcome == "ignored_expired_message":
+                    if outcome == 'awaiting_listing':
+                        if self.delivery_store.defer_inbound_scope(event.key):
+                            return True
+                        # A later snapshot can still reveal the stored message.
+                        # Do not replay an old or superseded inquiry for a reply.
+                        self.delivery_store.ignore_inbound_event(event.key, 'listing_unverified')
+                    elif outcome == "ignored_expired_message":
                         self.delivery_store.ignore_inbound_event(
                             event.key, "expired_message"
                         )
@@ -5322,6 +5381,7 @@ class XianyuLive:
         while True:
             fatal_auth_error = None
             transaction_task = None
+            inbox_task = None
             try:
                 # Token 与最新内存 Cookie 必须先准备好，再发起 WebSocket 握手。
                 self.connection_restart_flag = False
@@ -5366,6 +5426,7 @@ class XianyuLive:
                         self._pending_order_scan_loop()
                     )
                     transaction_task = asyncio.create_task(trade_sync.run(self))
+                    inbox_task = asyncio.create_task(self.inbox_sync.run(websocket))
                     self.last_delivery_retry_at = time.time()
                     self._schedule_delivery_task(self.retry_pending_deliveries())
 
@@ -5392,6 +5453,8 @@ class XianyuLive:
                                 break
 
                             # 会话创建响应：按 mid 完成 Future，不当作买家消息入库。
+                            if self.inbox_sync.resolve(websocket, message_data):
+                                continue
                             if self._resolve_conversation_response(message_data):
                                 continue
 
@@ -5451,6 +5514,10 @@ class XianyuLive:
                     if not future.done():
                         future.set_exception(ConnectionError("websocket disconnected"))
                 self._fail_pending_conversation_requests("websocket disconnected")
+                if inbox_task is not None:
+                    inbox_task.cancel()
+                    self.inbox_sync.disconnect(self.ws)
+                    await asyncio.gather(inbox_task, return_exceptions=True)
                 if self.ws is not None:
                     self.ws = None
                 # 清理任务

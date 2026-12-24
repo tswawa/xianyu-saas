@@ -4,7 +4,7 @@
 
   const API_PREFIX = "/xianyu-saas";
   const QR_LOGIN_POLL_MS = 1500;
-  const ASSET_VERSION = "20261219-01";
+  const ASSET_VERSION = "20261224-04";
   const AI_TEXT_PLACEHOLDERS = new Set(["无", "暂无", "没有", "未填写", "待填写", "待补充", "占位", "n/a", "na", "none", "null", "todo", "tbd"]);
   const ICONS = API_PREFIX + "/assets/icons.svg?v=" + ASSET_VERSION + "#";
   // 旧版视图 key → 新版视图 key（历史会话/书签兜底）。
@@ -106,6 +106,7 @@
     resourceDraftDirty: false,
     products: [],
     productsAccountKey: "",
+    productSnapshot: null,
     productsLoad: null,
     productsTruncated: null,
     productsTruncatedAccountKey: "",
@@ -154,8 +155,7 @@
       read: new Map(),
       takeover: new Map(),
     },
-    merchantPollTimer: 0,
-    merchantPollInFlight: false,
+    shopLive: null,
     inbox: {
       search: "",
       filter: "all",
@@ -501,8 +501,9 @@
         ? Object.assign({}, account, { last_error_code: liveAuthCode || liveSyncCode })
         : account;
       const status = accountStatusLabel(effectiveAccount);
-      const count = active && state.products.length ? state.products.length : Number(account.product_count || account.products_count || 0);
-      const sync = account.last_sync_at ? formatDate(account.last_sync_at) : "--";
+      const snapshot = active && state.productsAccountKey === account.key ? state.productSnapshot : null;
+      const count = active && (snapshot || state.products.length) ? state.products.length : Number(account.product_count || account.products_count || 0);
+      const sync = formatDate(snapshot?.syncedAt ?? account.last_sync_at);
       const label = accountLabel(account);
       const deleteLabel = "断开" + label;
       const switchLabel = active ? "当前店铺" : "切换到" + label;
@@ -1215,10 +1216,10 @@
     if (textarea) textarea.disabled = disabled;
     ["#aiSaveKnowledge", "#aiDisableKnowledge", "#aiExtractKnowledge"].forEach((selector) => {
       const button = $(selector);
-      if (button) button.disabled = disabled;
+      if (button) button.disabled = disabled || button.classList.contains("is-loading");
     });
     if ($("#aiRunPreview")) $("#aiRunPreview").disabled = !state.me || Boolean(state.ai.previewBusy);
-    text("#aiKnowledgeProductTitle", product ? aiProductTitle(product) : "尚未选择商品");
+    text("#aiKnowledgeProductTitle", product ? aiProductTitle(product) : state.ai.selectedItemId ? "所选商品已不在列表中" : "尚未选择商品");
     renderAiProductFacts(product);
     const status = aiKnowledgeStatus(product, state.ai.knowledge);
     const statusInfo = aiKnowledgeStatusInfo(status);
@@ -1232,7 +1233,7 @@
       textarea.value = value;
       state.ai.baseline.knowledge = value;
       state.ai.dirty.knowledge = false;
-    } else if (textarea && !product) {
+    } else if (textarea && !product && !state.ai.selectedItemId) {
       textarea.value = "";
       state.ai.baseline.knowledge = "";
     }
@@ -1346,6 +1347,7 @@
     if (!state.me) return false;
     const context = captureAccountContext();
     const generation = ++state.ai.loadGeneration;
+    const catalogRevision = state.productSnapshot?.revision;
     const [status, connection, config, templates, products] = await Promise.all([
       accountScopedApi(context, "/api/bot/ai/status"),
       accountScopedApi(context, "/api/bot/ai/connection"),
@@ -1359,6 +1361,7 @@
     state.ai.config = config?.config || config || null;
     state.ai.templates = Array.isArray(templates?.templates) ? templates.templates : [];
     state.ai.products = Array.isArray(products?.products) ? products.products : [];
+    state.ai.catalogRevision = catalogRevision;
     state.ai.productGeneration += 1;
     const availableIds = new Set(state.ai.products.map((item) => aiProductItemId(item)));
     if (!preserveSelection || !availableIds.has(String(state.ai.selectedItemId || ""))) {
@@ -3073,6 +3076,7 @@
     state.resourceDraftDirty = false;
     state.resourceBounds = null;
     stopResourcePolling();
+    state.productSnapshot = null;
     state.products = [];
     state.productsAccountKey = "";
     state.productsLoad = null;
@@ -3133,6 +3137,7 @@
   }
 
   function logout() {
+    stopMerchantPolling();
     state.refreshEpoch = Number(state.refreshEpoch || 0) + 1;
     state.accountEpoch = Number(state.accountEpoch || 0) + 1;
     state.resourcesGeneration = Number(state.resourcesGeneration || 0) + 1;
@@ -3202,6 +3207,7 @@
       };
     }
     resetManualReplyContext();
+    stopMerchantPolling();
     resetShopPanels();
     state.activeAccountKey = key;
     state.accountEpoch += 1;
@@ -3228,6 +3234,7 @@
     state.trendPeriod = 7;
     state.analyticsPage = null;
     state.resources = null;
+    state.productSnapshot = null;
     state.products = [];
     state.productsAccountKey = "";
     state.productsLoad = null;
@@ -3429,6 +3436,8 @@
           resetConversationCommands();
           state.config = null;
           state.bot = null;
+          stopMerchantPolling();
+          state.productSnapshot = null;
           state.products = [];
           state.productsAccountKey = "";
           state.productsLoad = null;
@@ -3481,6 +3490,17 @@
     text("#userAvatarBadge", username.slice(0, 1).toUpperCase());
   }
 
+  function renderCatalogStatus(view = shopStateView(state.bot || {})) {
+    const snapshot = state.productsAccountKey === state.activeAccountKey ? state.productSnapshot : null;
+    const count = snapshot ? state.products.length : state.products.length || view.productCount;
+    const lastSync = snapshot?.syncedAt ?? (state.bot?.last_sync_at || state.products[0]?.updated_at);
+    const stamp = formatDate(lastSync);
+    text("#shopProductState", count ? count + " 个商品" : view.catalog === "empty" || (snapshot?.revision && view.catalog === "ready") ? "暂无在售商品" : view.catalog === "blocked" ? "平台限制中" : view.connection === "checking" ? "正在整理" : "等待检测");
+    text("#shopLastSync", stamp);
+    $("#refreshProducts").title = "手动同步闲鱼商品 · " + (lastSync ? "最近同步 " + stamp : "等待首次同步")
+      + (snapshot?.truncated ? " · 仅显示部分商品" : "");
+  }
+
   function renderShopStatus() {
     const bot = state.bot || {};
     const account = currentAccount();
@@ -3489,14 +3509,11 @@
     const syncStatus = view.code;
     const connected = view.connection === "connected";
     const shopName = String(account?.name || bot.shop_name || (connected ? "已连接闲鱼店铺" : "未连接店铺"));
-    const count = state.products.length || view.productCount;
-    const lastSync = bot.last_sync_at || (state.products[0] && state.products[0].updated_at);
     const statusLabel = view.restricted ? "部分能力受限" : connected ? (cookieStatus.label || "已验证") : cookieStatus.label || "需要处理";
     const statusClass = connected && !view.restricted ? "badge-green" : ["risk_control", "risk_cooldown"].includes(syncStatus) ? "badge-amber" : COOKIE_BLOCKING_CODES.has(syncStatus) || view.restricted ? "badge-red" : "badge-muted";
     text("#shopAccountValue", shopName);
     text("#shopCookieState", connected ? "已验证" : statusLabel);
-    text("#shopProductState", count ? count + " 个商品" : view.catalog === "empty" ? "暂无在售商品" : view.catalog === "blocked" ? "平台限制中" : view.connection === "checking" ? "正在整理" : "等待检测");
-    text("#shopLastSync", lastSync ? formatDate(lastSync) : "--");
+    renderCatalogStatus(view);
     $("#shopConnectionBadge").textContent = statusLabel;
     $("#shopConnectionBadge").className = "badge " + statusClass;
 
@@ -3737,7 +3754,7 @@
         unavailable: ["暂时无法读取商品", "登录状态需要再次确认，稍后可以重新检测。", "重新检测商品", "sync"],
         not_available: ["暂时无法读取商品", "店铺连接后，系统会自动整理商品。", "查看店铺状态", "view"],
       };
-      const copy = copies[view.catalog] || copies.unavailable;
+      const copy = view.catalog === "ready" && state.productSnapshot?.revision ? copies.empty : copies[view.catalog] || copies.unavailable;
       text("#productsEmptyTitle", copy[0]);
       text("#productsEmptyMessage", copy[1]);
       const action = $("#productsEmptyAction");
@@ -4365,8 +4382,6 @@
   }
 
   function renderAutomation() {
-    const rules = Array.isArray(state.automation?.rules) ? state.automation.rules : [];
-
     const shopSelect = $("#automationShopSelect");
     if (shopSelect) {
       const accounts = state.accounts.length ? state.accounts : [{ key: state.activeAccountKey || "default", name: currentAccount()?.name || state.bot?.shop_name || "默认店铺", status: "unconfigured" }];
@@ -4432,6 +4447,11 @@
       if (fields.businessEnd && document.activeElement !== fields.businessEnd) fields.businessEnd.value = state.automation?.business_end || "23:30";
     }
 
+    renderRuleProducts();
+  }
+
+  function renderRuleProducts() {
+    const rules = Array.isArray(state.automation?.rules) ? state.automation.rules : [];
     const ruleProductOptions = $("#replyRuleProductOptions");
     if (ruleProductOptions) {
       ruleProductOptions.innerHTML = state.products.map((product) => '<option value="' + esc(String(product.id || "")) + '" label="' + esc(product.title || ("商品 " + product.id)) + '"></option>').join("");
@@ -5143,7 +5163,8 @@
     try {
       await Promise.all([
         loadShopResources({ silent: true }),
-        state.view === "home" ? loadHomePreview() : Promise.resolve(),
+        state.view === "home" ? loadRecentOrders() : Promise.resolve(),
+        state.shopLive?.fallback && refreshLiveViews(state.shopLive, ["catalog"]),
       ]);
     } catch {
       // Polling errors handled within loadShopResources
@@ -5890,16 +5911,8 @@
     $("#manualReplyDropzone").classList.toggle("is-disabled", !selected || locked);
   }
 
-  function renderChat(options = {}) {
-    renderConversations();
-    renderQuickReplies();
-    const selected = state.conversations.find((item) => item.chat_id === state.selectedChatId);
-    if (state.view === "chat") syncShopPanel(selected);
+  function renderPinnedProduct(selected) {
     const selectedProduct = selected ? state.products.find((item) => String(item.id) === String(selected.item_id || "")) : null;
-    const name = buyerName(selected);
-    text("#chatBuyerName", name);
-    $("#chatBuyerName").title = name;
-    $("#chatSearchToggle").disabled = !selected;
     $("#chatPinnedProduct").hidden = !selected?.item_id;
     text("#chatPinnedProductTitle", selectedProduct?.title || "咨询商品");
     text("#chatPinnedProductMeta", selected?.item_id ? `ID ${selected.item_id}` : "");
@@ -5911,6 +5924,18 @@
       thumb.innerHTML = thumbHtml;
       thumb._content = thumbHtml;
     }
+  }
+
+  function renderChat(options = {}) {
+    renderConversations();
+    renderQuickReplies();
+    const selected = state.conversations.find((item) => String(item.chat_id) === state.selectedChatId);
+    if (state.view === "chat") syncShopPanel(selected);
+    const name = buyerName(selected);
+    text("#chatBuyerName", name);
+    $("#chatBuyerName").title = name;
+    $("#chatSearchToggle").disabled = !selected;
+    renderPinnedProduct(selected);
     const messageSearch = $("#chatMessageSearch");
     if (messageSearch && messageSearch.value !== state.messageSearch) messageSearch.value = state.messageSearch;
     text("#chatMessageMatchCount", state.messageSearch ? state.messageMatchCount + " 条匹配" : "");
@@ -6495,6 +6520,7 @@
     const catalogStatus = catalogStatusMatches(options.catalogStatus, context) ? options.catalogStatus : null;
     return {
       token: catalogStatus ? "status:" + catalogStatus.token : "request:" + (++state.productsRequestGeneration),
+      live: options.live,
       catalogStatus,
       context,
     };
@@ -6510,7 +6536,7 @@
         let data;
         let loadError = null;
         try {
-          data = await accountScopedApi(pipeline.context, "/api/bot/products?limit=500");
+          data = await accountScopedApi(pipeline.context, "/api/bot/products?limit=500", request.live ? liveReadOptions(request.live) : {});
         } catch (error) {
           loadError = error;
         } finally {
@@ -6518,18 +6544,32 @@
         }
         if (!accountContextMatches(pipeline.context) || state.productsLoad !== pipeline) return null;
         if (active.superseded || pipeline.queued) continue;
+        if (request.live && !canRefreshCatalog(request.live)) continue;
         if (loadError) throw loadError;
+        if (request.live && (!Array.isArray(data?.products) || typeof data.revision !== "string")) continue;
         const pairedStatus = request.catalogStatus;
         if (pairedStatus && state.catalogStatus?.token !== pairedStatus.token) continue;
         const products = Array.isArray(data?.products) ? data.products : [];
         state.products = products;
         state.productsAccountKey = pipeline.context.accountKey;
-        state.productsTruncated = pairedStatus ? pairedStatus.truncated : null;
+        // Only the accepted full response can advance the revision. An empty
+        // string is a real snapshot state; absent metadata denotes a legacy API.
+        state.productSnapshot = typeof data?.revision === "string"
+          ? { revision: data.revision, syncedAt: data.synced_at || "", truncated: data.truncated === true } : null;
+        state.productsTruncated = pairedStatus ? pairedStatus.truncated || data?.truncated === true : null;
         state.productsTruncatedAccountKey = pairedStatus ? pipeline.context.accountKey : "";
         void loadProductDeliveryStatus();
         renderProducts();
-        renderShopStatus();
-        renderAutomation();
+        renderPinnedProduct(state.conversations.find(item => String(item.chat_id) === state.selectedChatId));
+        if (state.view === "chat" && state.inbox.search) renderConversations();
+        if (request.live) {
+          renderCatalogStatus();
+          if (state.view === "shops") renderAccountSwitcher();
+          renderRuleProducts();
+        } else {
+          renderShopStatus();
+          renderAutomation();
+        }
       }
       return accountContextMatches(pipeline.context) ? state.products : null;
     } finally {
@@ -6546,8 +6586,10 @@
       return Promise.resolve(state.products);
     }
     const request = productLoadRequest(context, options);
-    state.productsTruncated = null;
-    state.productsTruncatedAccountKey = "";
+    if (!request.live) {
+      state.productsTruncated = null;
+      state.productsTruncatedAccountKey = "";
+    }
     if (pipeline) {
       const currentToken = pipeline.current?.request?.token;
       const queuedToken = pipeline.queued?.token;
@@ -6693,25 +6735,37 @@
     // A user-selected conversation owns the message pane until its response
     // settles. Background refreshes must not advance the shared generation
     // and discard that response, otherwise the pane can remain empty.
-    if (state.messageSelectionInFlight) return;
+    const live = options.live;
+    const commandGeneration = state.conversationCommands.generation;
+    const canUpdate = () => !live || (liveCurrent(live) && state.view === "chat" && !$("dialog[open]")
+      && !manualReplyOperationInFlight() && !state.inboxSearchTimer && !state.messageSearchTimer
+      && commandGeneration === state.conversationCommands.generation);
+    if (state.messageSelectionInFlight || !canUpdate()) return false;
     const context = Object.assign(captureAccountContext(), {
       generation: ++state.messageLoadGeneration,
     });
     const contextMatches = () => context.generation === state.messageLoadGeneration
-      && accountContextMatches(context);
+      && accountContextMatches(context) && canUpdate();
     const requestedChatId = String(chatId || "");
     const params = new URLSearchParams({ limit: "100" });
     if (state.inbox?.search) params.set("search", state.inbox.search);
     if (state.inbox?.filter === "unread") params.set("unread_only", "true");
     if (state.inbox?.filter === "needs_human") params.set("needs_human_only", "true");
-    const conversationData = await api("/api/bot/conversations?" + params.toString());
-    if (!contextMatches()) return;
+    const readOptions = live ? liveReadOptions(live) : {};
+    const conversationData = await accountScopedApi(context, "/api/bot/conversations?" + params.toString(), readOptions);
+    if (!contextMatches()) return false;
+    if (live && !Array.isArray(conversationData?.conversations)) return false;
+    const previous = state.conversations.find(item => String(item.chat_id) === state.selectedChatId);
     state.conversations = Array.isArray(conversationData?.conversations) ? conversationData.conversations : [];
     if (conversationData && typeof conversationData.needs_human_total === "number") {
       state.inbox.needsHumanTotal = conversationData.needs_human_total;
     }
     const hasConversation = (candidate) => state.conversations.some((item) => String(item.chat_id || "") === candidate);
     const currentChatId = String(state.selectedChatId || "");
+    // A new buyer can push the draft's conversation out of the latest page.
+    if (live && previous && !hasConversation(currentChatId) && ($("#manualReplyInput").value || state.manualReply.attachments.length)) {
+      state.conversations.push(previous);
+    }
     let nextChatId = requestedChatId && hasConversation(requestedChatId)
       ? requestedChatId
       : currentChatId && hasConversation(currentChatId)
@@ -6734,8 +6788,8 @@
     }
     const messageParams = new URLSearchParams({ limit: "200", chat_id: nextChatId });
     if (state.messageSearch) messageParams.set("search", state.messageSearch);
-    const data = await api("/api/bot/messages?" + messageParams.toString());
-    if (!contextMatches() || nextChatId !== String(state.selectedChatId || "")) return;
+    const data = await accountScopedApi(context, "/api/bot/messages?" + messageParams.toString(), readOptions);
+    if (!contextMatches() || nextChatId !== String(state.selectedChatId || "")) return false;
     state.messages = data.messages || [];
     state.messageMatchCount = Number(data.match_count || 0);
     renderChat({ preserveScroll: Boolean(options.preserveScroll) });
@@ -6758,37 +6812,155 @@
     }, 220);
   }
 
-  function merchantDisplayVisible() {
-    return !document.hidden && state.view === "chat";
+  const catalogViews = new Set(["home", "shops", "goods", "chat", "ai-config", "auto-reply", "templates", "product-actions"]);
+  const tradeViews = new Set(["trades", "ratings", "refunds"]);
+
+  function liveCurrent(live) {
+    return state.shopLive === live && accountContextMatches(live.context) && !document.hidden && Boolean(state.me);
+  }
+
+  function liveReadOptions(live) {
+    return { signal: live.controller.signal, timeoutMs: 10000, cache: "no-store" };
+  }
+
+  function canRefreshCatalog(live) {
+    return liveCurrent(live) && catalogViews.has(state.view) && !state.automationMutationOwner
+      && !$("dialog[open], #refreshProducts.is-loading, [data-sync-products].is-loading");
+  }
+
+  async function refreshLiveCatalog(live) {
+    const previous = state.productSnapshot;
+    const context = live.context;
+    if (!canRefreshCatalog(live) || state.productsLoad || state.productsAccountKey !== context.accountKey) return false;
+    if (!previous) return; // Older servers only return { products }.
+    const meta = await accountScopedApi(context, "/api/bot/products/revision", liveReadOptions(live));
+    if (!canRefreshCatalog(live) || state.productsLoad || state.productSnapshot !== previous || typeof meta?.revision !== "string") return false;
+    if (meta.revision !== previous.revision) {
+      await loadProducts({ force: true, live });
+      if (!canRefreshCatalog(live) || state.productSnapshot === previous) return false;
+    } else if (meta.synced_at !== previous.syncedAt || meta.truncated !== previous.truncated) {
+      previous.syncedAt = meta.synced_at || "";
+      previous.truncated = meta.truncated === true;
+      renderCatalogStatus();
+    }
+
+    // These panels have additional per-product data. Retry a failed panel read
+    // without reloading the catalog, changing the selected item or remounting.
+    const revision = state.productSnapshot?.revision;
+    if (state.view === "ai-config" && state.ai.catalogRevision !== revision) {
+      const generation = state.ai.loadGeneration;
+      const data = await accountScopedApi(context, "/api/bot/ai/products", liveReadOptions(live));
+      if (!canRefreshCatalog(live) || state.view !== "ai-config" || generation !== state.ai.loadGeneration
+          || revision !== state.productSnapshot?.revision || !Array.isArray(data?.products)) return false;
+      state.ai.products = data.products;
+      state.ai.catalogRevision = revision;
+      renderAiKnowledgeEditor({ preserveText: true });
+      if (state.ai.dirty.knowledge) text("#aiKnowledgeEditMode", "有未保存修改");
+    } else if (state.view === "product-actions" && mountedPanel?.refreshCatalog && mountedPanel.catalogRevision !== revision) {
+      const panel = mountedPanel;
+      if (await panel.refreshCatalog() === false) return false;
+      if (panel === mountedPanel) panel.catalogRevision = revision;
+    }
+  }
+
+  // Coalesce bursts while local reads are in progress. A busy editor or
+  // conversation selection defers the invalidation rather than losing it.
+  async function refreshLiveViews(live, changed = []) {
+    if (!liveCurrent(live)) return;
+    if (changed.includes("trades")) {
+      window.dispatchEvent(new CustomEvent("shop-trades-updated", { detail: { accountKey: live.context.accountKey } }));
+    }
+    if (state.view === "home" && (changed.includes("trades") || changed.includes("inbox"))) {
+      live.pending.add("overview");
+    }
+    if (changed.includes("catalog")) live.pending.add("catalog");
+    if (changed.includes("inbox") && state.view === "chat") live.pending.add("inbox");
+    if (live.updating) return;
+    window.clearTimeout(live.localTimer);
+    if (state.view !== "chat") live.pending.delete("inbox");
+    if (state.view !== "home") live.pending.delete("overview");
+    if (!catalogViews.has(state.view)) return;
+    live.updating = true;
+    let retryDelay = 1000;
+    const update = async (kind, task) => {
+      if (!live.pending.delete(kind)) return;
+      try {
+        if (await task() !== false) return;
+      } catch {
+        retryDelay = 5000;
+      }
+      live.pending.add(kind);
+    };
+    await Promise.all([
+      update("overview", () => Promise.all([loadTodayAnalytics(), loadTrendAnalytics()])),
+      update("catalog", () => refreshLiveCatalog(live)),
+      update("inbox", () => loadMessages(state.selectedChatId, { preserveScroll: true, live })),
+    ]);
+    live.updating = false;
+    if (!liveCurrent(live) || !catalogViews.has(state.view)) return;
+    if (live.pending.size) {
+      live.localTimer = window.setTimeout(() => refreshLiveViews(live), retryDelay);
+    } else if (live.fallback && !shouldPollResources()) {
+      live.localTimer = window.setTimeout(() => refreshLiveViews(live, ["catalog", "inbox"]), 5000);
+    }
+  }
+
+  async function waitForShopChanges(live) {
+    if (!liveCurrent(live)) return;
+    const cursor = live.cursor;
+    const started = Date.now();
+    let delay = 0;
+    try {
+      const data = await accountScopedApi(live.context, "/api/bot/live?cursor=" + encodeURIComponent(cursor), {
+        signal: live.controller.signal, timeoutMs: 30000, cache: "no-store",
+      });
+      if (!liveCurrent(live)) return;
+      if (typeof data?.cursor !== "string" || !Array.isArray(data.changed)) throw new Error("无效的变更游标");
+      live.cursor = data.cursor;
+      live.fallback = !live.cursor;
+      live.failures = 0;
+      // Subscribe first, then reconcile the initial/reconnect window once.
+      const changed = !cursor && live.cursor ? ["catalog", ...(state.view === "chat" ? ["inbox"] : []), ...data.changed] : data.changed;
+      if (!cursor && live.cursor && tradeViews.has(state.view)) changed.push("trades");
+      if (changed.length || live.fallback) void refreshLiveViews(live, changed);
+      if (live.fallback) return;
+      // A real idle request waits server-side. Bound fast empty mock responses.
+      if (cursor) delay = Math.max(0, (data.changed.length ? 150 : 1000) - (Date.now() - started));
+    } catch (error) {
+      if (!liveCurrent(live)) return;
+      live.cursor = "";
+      live.fallback = true;
+      void refreshLiveViews(live, ["catalog", "inbox"]);
+      if (error?.status === 404 || error?.status === 405) return;
+      delay = Math.min(60000, 5000 * 2 ** live.failures++);
+    }
+    live.waitTimer = window.setTimeout(() => waitForShopChanges(live), delay);
   }
 
   function stopMerchantPolling() {
-    if (state.merchantPollTimer) window.clearTimeout(state.merchantPollTimer);
-    state.merchantPollTimer = 0;
-  }
-
-  function scheduleMerchantPolling() {
-    stopMerchantPolling();
-    if (!merchantDisplayVisible()) return;
-    state.merchantPollTimer = window.setTimeout(async () => {
-      state.merchantPollTimer = 0;
-      if (merchantDisplayVisible() && !state.merchantPollInFlight) {
-        state.merchantPollInFlight = true;
-        try {
-          await loadMessages(state.selectedChatId, { preserveScroll: true });
-        } catch (error) {
-          // The next cycle retries transient platform/API failures silently.
-        } finally {
-          state.merchantPollInFlight = false;
-        }
-      }
-      scheduleMerchantPolling();
-    }, 5000);
+    const live = state.shopLive;
+    if (!live) return;
+    state.shopLive = null;
+    window.clearTimeout(live.waitTimer);
+    window.clearTimeout(live.localTimer);
+    live.controller.abort();
   }
 
   function syncMerchantPolling() {
-    if (merchantDisplayVisible()) scheduleMerchantPolling();
-    else stopMerchantPolling();
+    if (document.hidden || !state.me || !state.activeAccountKey || $("#workspace").hidden
+        || (!catalogViews.has(state.view) && !tradeViews.has(state.view))) {
+      stopMerchantPolling();
+      return;
+    }
+    if (state.shopLive && liveCurrent(state.shopLive)) {
+      void refreshLiveViews(state.shopLive);
+      return;
+    }
+    stopMerchantPolling();
+    const live = { context: captureAccountContext(), controller: new AbortController(), cursor: "",
+      pending: new Set(), failures: 0, fallback: false, updating: false };
+    state.shopLive = live;
+    void waitForShopChanges(live);
   }
 
   async function selectConversation(chatId) {
@@ -6861,18 +7033,6 @@
         if (recentOrdersLoad === request) recentOrdersLoad = null;
       }
     })();
-    return request.promise;
-  }
-
-  let homePreviewLoad = null;
-
-  async function loadHomePreview() {
-    const context = captureAccountContext();
-    if (homePreviewLoad && accountContextMatches(homePreviewLoad.context)) return homePreviewLoad.promise;
-    const request = { context, promise: null };
-    homePreviewLoad = request;
-    request.promise = Promise.all([loadRecentOrders(), loadProducts({ force: true }).catch(() => {})])
-      .finally(() => { if (homePreviewLoad === request) homePreviewLoad = null; });
     return request.promise;
   }
 
@@ -8703,7 +8863,7 @@
     return `
       <div class="ops-error-card">
         <div class="ops-error-head">
-          <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261219-01#circle-alert"></use></svg>
+          <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261224-04#circle-alert"></use></svg>
           <strong>${escapeHtml(err.message || "操作执行异常")}</strong>
         </div>
         <div class="ops-error-meta">${meta}</div>
@@ -9130,7 +9290,7 @@
       container.innerHTML = `
         <div class="ops-empty-panel">
           <div class="ops-empty-icon">
-            <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261219-01#sparkles"></use></svg>
+            <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261224-04#sparkles"></use></svg>
           </div>
           <h3>想了解店铺的哪些情况？</h3>
           <p>选个问题，或者直接在下面输入。交易数据以上次同步为准。</p>
@@ -9151,7 +9311,7 @@
       html += `
         <div class="ops-msg-wrap ops-msg-assistant">
           <div class="ops-bubble-assistant ops-run-progress">
-            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261219-01#refresh-cw"></use></svg>
+            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261224-04#refresh-cw"></use></svg>
             <span>正在加载运维历史记录…</span>
           </div>
         </div>
@@ -9252,7 +9412,7 @@
       html += `
         <div class="ops-msg-wrap ops-msg-assistant">
           <div class="ops-bubble-assistant ops-run-progress">
-            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261219-01#refresh-cw"></use></svg>
+            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261224-04#refresh-cw"></use></svg>
             <span>${escapeHtml(progressText)}</span>
           </div>
         </div>
@@ -9271,7 +9431,7 @@
       let retryBtn = "";
       if (isTerminalFailure && isRecoverable) {
         const runId = r.id || r.run_id;
-        retryBtn = `<button type="button" class="button button-secondary button-compact ops-retry-btn" data-retry-run="${escapeHtml(runId)}"><svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261219-01#refresh-cw"></use></svg><span>重试失败任务</span></button>`;
+        retryBtn = `<button type="button" class="button button-secondary button-compact ops-retry-btn" data-retry-run="${escapeHtml(runId)}"><svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261224-04#refresh-cw"></use></svg><span>重试失败任务</span></button>`;
       }
 
       html += `
@@ -9465,9 +9625,10 @@
     const [target, module, payload] = panel;
     const root = document.getElementById(target);
     if (!root) return;
-    const entry = { root, id };
+    const entry = { root, id, catalogRevision: state.productSnapshot?.revision };
     mountedPanel = entry;
     const env = moduleEnv(context, () => valid() && mountedPanel === entry);
+    env.onCatalogChange = handler => { entry.refreshCatalog = handler; };
     const mount = window[module]?.mount;
     if (mount) entry.dispose = mount(root, env, selectedItemId || payload);
     else root.textContent = "功能模块加载失败，请刷新页面";
@@ -9507,7 +9668,7 @@
     if (view === "home") {
       void loadOverviewSignals();
       void loadShopResources({ silent: true });
-      void loadHomePreview();
+      void loadRecentOrders();
     }
     if (view === "shops") {
       renderAccountSwitcher();
@@ -9517,8 +9678,8 @@
       void loadShopResources({ silent: true });
     }
     if (view === "goods") {
-      loadProducts({ force: true }).catch((error) => showToast(error.message, "error"));
-      void loadProductDeliveryStatus();
+      if (!state.productSnapshot) loadProducts({ force: true }).catch((error) => showToast(error.message, "error"));
+      else void loadProductDeliveryStatus();
     }
     if (view === "auto-reply") loadAutomation().catch((error) => showToast(error.message, "error"));
     if (view === "common-service") loadAutomation().catch((error) => showToast(error.message, "error"));
@@ -10806,12 +10967,18 @@
     $$("#analyticsPeriod [data-period]").forEach((button) => button.addEventListener("click", () => {
       void loadTrendAnalytics(Number(button.dataset.period || 7)).catch((error) => showToast(error.message, "error"));
     }));
+    window.addEventListener("shop-data-changed", ({ detail }) => {
+      const live = state.shopLive;
+      if (live && detail?.accountKey === live.context.accountKey && Array.isArray(detail.changed)) {
+        void refreshLiveViews(live, detail.changed);
+      }
+    });
     document.addEventListener("visibilitychange", () => {
       syncMerchantPolling();
       syncResourcePolling();
       if (!document.hidden && shouldPollResources()) {
         void loadShopResources({ silent: true });
-        if (state.view === "home") void loadHomePreview();
+        if (state.view === "home") void loadRecentOrders();
       }
     });
     $("#refreshShopResources")?.addEventListener("click", () => {

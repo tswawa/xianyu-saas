@@ -117,6 +117,7 @@ import notifications
 import qq_binding
 import model_profiles
 import shop_storage
+import shop_changes
 from shop_sync import (
     CANONICAL_STATUS_CODES,
     ShopSyncError,
@@ -4319,18 +4320,40 @@ def get_product_delivery_status(user=Depends(Auth.current_user), account=Depends
     return {"available": True, "items": list(items.values())}
 
 
+def _catalog_info(snapshot):
+    # Unlike the optimistic write guard, the UI revision ignores fetch times.
+    # Keep item order and thumbnail changes: both affect the displayed cards.
+    revision = ''
+    if snapshot:
+        cards = [{k: v for k, v in item.items() if k != 'updated_at'}
+                 for item in snapshot.get('products', []) if isinstance(item, dict)]
+        wire = json.dumps([snapshot.get('account_ref'), cards], sort_keys=True, separators=(',', ':'))
+        revision = hashlib.sha256(wire.encode()).hexdigest()[:32]
+    return {
+        'revision': revision,
+        'synced_at': str((snapshot or {}).get('synced_at') or ''),
+        'truncated': bool((snapshot or {}).get('truncated')),
+    }
+
+
+@app.get('/api/bot/products/revision')
+def get_products_revision(response: Response, user=Depends(Auth.current_user), account=Depends(current_shop_account)):
+    _require_permission(user, 'products.manage')
+    response.headers['Cache-Control'] = 'private, no-store'
+    return _catalog_info(load_verified_snapshot(user['id'], str(account['account_key'])))
+
+
 @app.get("/api/bot/products")
 def get_products(
+    response: Response,
     user=Depends(Auth.current_user),
     account=Depends(current_shop_account),
     limit: int = 500,
 ):
     _require_permission(user, "products.manage")
-    return {
-        "products": records.products(
-            user["id"], max(1, min(int(limit), 500)), str(account["account_key"])
-        )
-    }
+    response.headers['Cache-Control'] = 'private, no-store'
+    snapshot = load_verified_snapshot(user['id'], str(account['account_key']))
+    return {**_catalog_info(snapshot), 'products': records.snapshot_products(snapshot, limit)}
 
 
 def _shared_connection_guard(user):
@@ -7158,7 +7181,7 @@ _watchdog_thread = None
 
 
 # Each module receives the same authenticated shop dependencies as the original endpoints.
-for _feature in (trade_api, buyer_notes, advanced_delivery, product_actions, notifications, qq_binding, model_profiles, shop_storage):
+for _feature in (trade_api, buyer_notes, advanced_delivery, product_actions, notifications, qq_binding, model_profiles, shop_storage, shop_changes):
     app.include_router(_feature.router(sys.modules[__name__]))
 
 

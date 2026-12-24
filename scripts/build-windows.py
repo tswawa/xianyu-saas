@@ -60,7 +60,10 @@ def main():
         if any(b'-----BEGIN ' + kind + b'-----' in raw for kind in (b'PRIVATE KEY', b'OPENSSH PRIVATE KEY')):
             raise SystemExit('private-key material rejected')
         selected.append(name)
-    required = {'backend/app.py', 'backend/windows_runtime.py', 'backend/login_credentials.py', 'worker/main.py', 'frontend/index.html', 'frontend/assets/release-notice.json', 'deploy/windows/app.ico'}
+    required = {'backend/app.py', 'backend/windows_runtime.py', 'backend/login_credentials.py',
+                'backend/catalog_sync.py', 'backend/shop_changes.py', 'backend/sync_schedule.py',
+                'worker/main.py', 'worker/inbox_sync.py', 'worker/trade_sync.py', 'frontend/index.html',
+                'frontend/assets/release-notice.json', 'deploy/windows/app.ico'}
     if not required.issubset(selected):
         raise SystemExit('incomplete Windows application inputs')
     datas = [[str(ROOT / name), str(Path(name).parent)] for name in selected]
@@ -82,7 +85,7 @@ def main():
     executable = output / 'app/XianyuSaaS.exe'
     if not executable.is_file():
         raise SystemExit('Windows executable was not produced')
-    record = {**metadata, 'executable': str(executable), 'size': executable.stat().st_size,
+    record = {**metadata, 'executable': executable.relative_to(output).as_posix(), 'size': executable.stat().st_size,
         'sha256': hashlib.sha256(executable.read_bytes()).hexdigest(), 'application_source_files': len(selected), 'self_contained': True,
         'authenticode_signed': False, 'user_data_included': False,
         'dependency_lock_sha256': hashlib.sha256(lock.read_bytes()).hexdigest(), 'python_version': sys.version.split()[0]}

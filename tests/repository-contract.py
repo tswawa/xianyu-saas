@@ -86,8 +86,6 @@ PORTABLE_PATHS = (
 )
 FORBIDDEN_PATH_PARTS = {"runtime-data", ".local", "test-results", ".narrafork", ".lock", ".tools", "tools"}
 HOST_SPECIFIC_PATHS = (
-    "/home/admin",
-    "/home/nalnana",
     "/opt/",
     "/var/lib/",
 )
@@ -141,6 +139,8 @@ for relative in PORTABLE_PATHS:
             continue
         # Standard application/updater paths are portable, unlike private host paths.
         text = re.sub(r"/var/lib/xianyu-(?:saas|updater)(?=$|[/\s`'\"，。；）)])", "<application-state>", text)
+        # Match absolute home directories without embedding any local usernames.
+        assert not re.search(r"(?<![A-Za-z0-9_.-])/home/[\w.-]+", text), f"host-specific home path in {relative_path}"
         for fragment in HOST_SPECIFIC_PATHS:
             assert fragment not in text, f"host-specific path in {path.relative_to(ROOT)}: {fragment}"
 
