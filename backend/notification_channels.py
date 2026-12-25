@@ -60,7 +60,7 @@ def _post(service, url, payload, before_send, *, token=None):
     parsed = urlsplit(url)
     if parsed.scheme != 'https' or parsed.netloc not in {'api.bot.qq.com', 'qyapi.weixin.qq.com'}:
         raise ValueError
-    target = service._agent_resolved_target(url, allow_loopback=False, timeout=3)
+    target = service._bounded_resolved_target(url, allow_loopback=False, timeout=3, agent=True)
     resolved, addresses = target
     if resolved != parsed or not addresses or any(not _public(ipaddress.ip_address(a[3][0])) for a in addresses):
         raise ValueError
