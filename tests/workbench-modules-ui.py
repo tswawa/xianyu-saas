@@ -148,7 +148,9 @@ def check_chat(page, view):
             route.fallback()
     page.route('**/api/bot/**', mock)
     view('chat')
-    page.locator('#chatMessages .message-row').last.wait_for()
+    # The previous live conversation stays visible until the new reads finish.
+    page.locator('#chatBuyerName').filter(has_text=chats[0]['buyer_label'].split(' · ')[1]).wait_for()
+    page.locator('#chatMessages .message-row').nth(len(messages) - 1).wait_for()
     assert page.locator('#chatBuyerName').inner_text() == '样例甲号'
     assert page.get_by_role('button', name='整理知识').is_visible()
     assert page.locator('#chatMessageSearch').is_hidden()
