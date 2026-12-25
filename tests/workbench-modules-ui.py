@@ -200,10 +200,10 @@ def test_ui(base, auth):
         uid, storage = seed()
         page.goto(base + '/xianyu-saas/', wait_until='domcontentloaded')
         page.locator('#workspace:not([hidden])').wait_for()
-        page.locator('#homeBusiness').get_by_text('¥0.10', exact=True).first.wait_for()
-        if page.locator('#releaseNoticeDialog[open]').count():
-            page.locator('#acknowledgeReleaseNotice').click()
-            page.locator('#releaseNoticeDialog[open]').wait_for(state='hidden')
+        # This is a new temporary owner. The first-run notice can arrive
+        # after the dashboard data, so wait for it rather than sampling once.
+        page.locator('#releaseNoticeDialog[open] #acknowledgeReleaseNotice').click()
+        page.locator('#releaseNoticeDialog[open]').wait_for(state='hidden')
         def view(name):
             page.locator(f'[data-view="{name}"]').first.evaluate('el=>el.click()')
             page.locator(f'[data-panel="{name}"]:visible').wait_for()
@@ -365,7 +365,10 @@ def main():
             test_ui('http://127.0.0.1:'+str(sock.getsockname()[1]),{'username':'testowner','password':'temporary-password-42'})
         finally:
             server.should_exit=True
-            thread.join(5)
+            # Allow the last long poll to finish before closing its SQLite
+            # connection and Python's thread pool, including on Windows.
+            thread.join(app.shop_changes.WAIT_SECONDS + 5)
+            assert not thread.is_alive(), 'test server did not finish shutdown'
             app.db.con.close()
             app._api_process_lock.close()
 
