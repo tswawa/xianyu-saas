@@ -20,6 +20,7 @@ import ai_customer_service as ai_service_module  # noqa: E402
 from ai_customer_service import AIService, AIServiceError  # noqa: E402
 from ai_provider_adapters import (  # noqa: E402
     ProviderAdapterError,
+    TEXT_MAX_TOKENS,
     build_request,
     normalize_base_url,
     normalize_provider,
@@ -162,6 +163,143 @@ def assert_adapter_shapes() -> None:
             assert error.code == "response_invalid"
 
 
+def assert_text_budgets() -> None:
+    assert TEXT_MAX_TOKENS == 16_384
+
+    def payload(provider, **options):
+        return build_request(provider, "https://example.com", "model", "key", {
+            "messages": MESSAGES, **options,
+        })["payload"]
+
+    for provider, path in (
+        ("openai", ("max_tokens",)),
+        ("responses", ("max_output_tokens",)),
+        ("anthropic", ("max_tokens",)),
+        ("gemini", ("generationConfig", "maxOutputTokens")),
+        ("ollama", ("options", "num_predict")),
+    ):
+        for requested, expected in ((0, 1), (20, 20), (8192, 8192), (16_384, 16_384),
+                                    (16_385, 16_384), (10**500, 16_384), (1e300, 16_384)):
+            body = payload(provider, max_tokens=requested)
+            assert "max_completion_tokens" not in body
+            value = body
+            for key in path:
+                value = value[key]
+            assert type(value) is int and value == expected, (provider, requested)
+        for invalid in (True, None, float("inf"), float("-inf"), float("nan")):
+            body = payload(provider, max_tokens=invalid, temperature=float("inf"), top_p=10**500)
+            assert body == payload(provider)
+
+    assert "max_tokens" in payload("openai")
+    for requested, expected in ((13, 13), (16_384, 16_384), (10**500, 16_384), (float("inf"), 512)):
+        body = payload("openai", max_tokens=42, max_completion_tokens=requested)
+        assert body["max_completion_tokens"] == expected and "max_tokens" not in body
+
+
+def assert_response_error(provider, response, code) -> None:
+    try:
+        parse_response(provider, response)
+    except ProviderAdapterError as error:
+        assert error.code == code, (provider, code, error.code)
+        assert "private" not in str(error)
+        if code == "output_truncated":
+            assert "未生成完整答复" in str(error)
+        return
+    raise AssertionError(f"{provider} should have rejected the response with {code}")
+
+
+def assert_text_responses() -> None:
+    def chat(content, finish="stop", **fields):
+        return {"choices": [{"finish_reason": finish, "message": {"content": content, **fields}}]}
+
+    def gemini(finish, *parts):
+        return {"candidates": [{"finishReason": finish, "content": {"parts": list(parts)}}]}
+
+    text = {"type": "text", "text": "answer"}
+    thought = {"type": "thinking", "text": "private"}
+    reasoning = {"type": "reasoning", "content": [{"type": "output_text", "text": "private"}]}
+    for provider, response in (
+        ("openai", chat("", "max_tokens", reasoning_content="private")),
+        ("openai", chat("partial", "incomplete")),
+        ('openai', {'choices':[{'native_finish_reason':'MAX_TOKENS', 'finish_reason':None,
+                                'message':{'content':'partial'}}]}),
+        ("responses", {"status": "incomplete", "output_text": "partial"}),
+        ("responses", {"output_text": "partial", "output": [
+            {"type": "message", "status": "incomplete", "content": [text]},
+        ]}),
+        ("anthropic", {"stop_reason": "max_tokens", "content": [text]}),
+        ("anthropic", {"stop_reason": "model_context_window_exceeded", "content": []}),
+        ("gemini", gemini("MAX_TOKENS", {"text": "partial"})),
+        ("gemini", {"candidates": [{"finishReason": "MAX_TOKENS"}]}),
+        ("ollama", {"done": True, "done_reason": "length", "message": {"content": "partial"}}),
+    ):
+        assert_response_error(provider, response, "output_truncated")
+
+    for provider in ("openai", "responses"):
+        for body in (
+            chat(None, reasoning_content="private"), chat(" ", reasoning="private"),
+            chat("", reasoning_details=[{"type": "reasoning.text", "text": "private"}]),
+            chat([thought]), chat("\n<THINK>private\ntext</THINK>\n"),
+            {**chat(""), "usage": {"completion_tokens_details": {"reasoning_tokens": 1}}},
+            {**chat(""), "usage": {"reasoning_tokens": 1}},
+        ):
+            assert_response_error(provider, body, "reasoning_only")
+        for value in (None, "", " \t\n", [], [{"type": "text", "text": " "}]):
+            assert_response_error(provider, chat(value), "empty_output")
+        for count in (0, -1, True, "3", 1.0, float("inf"), 2**31, 10**500):
+            usage = {"completion_tokens": 42, "completion_tokens_details": {"reasoning_tokens": count}}
+            assert_response_error(provider, {**chat("", reasoning_content=" "), "usage": usage}, "empty_output")
+    assert_response_error('responses', {'output':[], 'usage':{'output_tokens_details':{'reasoning_tokens':7}}}, 'reasoning_only')
+    assert_response_error("responses", {"output": [reasoning]}, "reasoning_only")
+    assert_response_error("responses", {
+        "output_text": "", "usage": {"output_tokens_details": {"reasoning_tokens": 9}},
+    }, "reasoning_only")
+
+    for provider, response in (
+        ("openai", chat("<think>private</think>answer<think>private</think>", reasoning_content="private")),
+        ("openai", chat([thought, {"text": "<think>private"}, {"text": "</think>answer"}])),
+        ("responses", {"output": [reasoning, {"type": "message", "content": [text]}]}),
+        ("anthropic", {"stop_reason": "end_turn", "content": [thought, text]}),
+        ("gemini", gemini("STOP", {"text": "private", "thought": True}, {"text": "answer"})),
+        ("ollama", {"done": True, "message": {"thinking": "private", "content": "answer"}}),
+    ):
+        result = parse_response(provider, response)
+        assert result["choices"][0]["message"]["content"] == "answer"
+        assert "private" not in json.dumps(result)
+
+    # Explicit refusal, filtering and tool activity take priority over retryable failures.
+    for provider, response in (
+        ("openai", {"choices": [{"message": {}}]}),
+        ("openai", chat({"text": "private"})),
+        ("openai", chat("bad\x00text")),
+        ("openai", chat("", "length", content_filter_results={"category": {"filtered": True}})),
+        ("openai", chat("<think>private")),
+        ("openai", chat("private</think>answer")),
+        ("openai", chat("partial", None)),
+        ('openai', {'choices':[{'native_finish_reason':'SAFETY','finish_reason':'length',
+                                'message':{'content':'private'}}]}),
+        ("openai", chat("", "length", refusal="private")),
+        ("openai", chat(None, "content_filter", reasoning_content="private")),
+        ("openai", chat("", "tool_calls", reasoning_content="private")),
+        ("openai", chat("answer", "length", tool_calls=[{}])),
+        ("openai", chat(None, function_call={"name": "test"})),
+        ("openai", chat([text, {"type": "refusal", "refusal": "private"}])),
+        ("responses", {"status": "failed", "output_text": "partial"}),
+        ("responses", {"status": "incomplete", "incomplete_details": {"reason": "content_filter"}}),
+        ("responses", {"output_text": "answer", "output": [reasoning, {"type": "function_call"}]}),
+        ("responses", {"output_text": "answer", "output": [{"type": "message", "content": [{"type": "refusal"}]}]}),
+        ("anthropic", {"stop_reason": "refusal", "content": [text]}),
+        ("anthropic", {"stop_reason": "max_tokens", "content": [text, {"type": "tool_use"}]}),
+        ("gemini", gemini("SAFETY", text)),
+        ("gemini", {"candidates": [{"finishReason": "MAX_TOKENS", "safetyRatings": [{"blocked": True}]}]}),
+        ("gemini", gemini("STOP", {"thought": True, "text": "private"})),
+        ("gemini", gemini("STOP", text, {"functionCall": {}})),
+        ("ollama", {"done": False, "message": {"content": "partial"}}),
+        ("ollama", {"message": {"content": "answer", "tool_calls": [{}]}}),
+    ):
+        assert_response_error(provider, response, "response_invalid")
+
+
 def assert_service_provider_flow() -> None:
     calls: list[dict] = []
 
@@ -262,7 +400,7 @@ def assert_service_provider_flow() -> None:
             assert error.code == "verification_invalid"
 
         responses_calls = [call for call in calls if call["url"].endswith("/responses")]
-        assert responses_calls[0]["payload"]["max_output_tokens"] == 256
+        assert responses_calls[0]["payload"]["max_output_tokens"] == 4096
         assert responses_calls[-1]["payload"]["max_output_tokens"] == 20
         assert all("input" in call["payload"] for call in responses_calls)
         assert any(call["headers"].get("x-api-key") == "key-anthropic" for call in calls)
@@ -431,6 +569,8 @@ def assert_pinned_real_network_path() -> None:
 
 def main() -> None:
     assert_adapter_shapes()
+    assert_text_budgets()
+    assert_text_responses()
     assert_service_provider_flow()
     assert_pinned_real_network_path()
     print("AI provider adapter contract: five formats, pinned DNS connections and unified responses passed")

@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from account_storage import AccountStorageError, normalize_account_key
 from ai_customer_service import AIServiceError, CONNECTION_FILE, VERIFICATION_TTL_SECONDS, _bounded_text
+from ai_text_policy import probe_payload
 from ai_provider_adapters import ProviderAdapterError, is_api_key_required, normalize_provider
 
 
@@ -381,15 +382,7 @@ class UserAIConnections:
         routing_session = _bounded_text(routing_session, 200)
         if any(ord(char) < 32 or ord(char) == 127 for char in routing_session):
             raise AIServiceError("invalid_payload", 400)
-        payload = {
-            "messages": [{"role": "system", "content": "Return only OK."},
-                         {"role": "user", "content": "Connection test."}],
-            "max_tokens": 256 if candidate["provider"] == "openai_responses" else 32,
-            "temperature": 0,
-        }
-        if (candidate["provider"] == "openai_chat_completions"
-                and candidate["model"].lower() in {"deepseek-v4-flash", "deepseek-v4-pro"}):
-            payload["thinking"] = {"type": "disabled"}
+        payload = probe_payload(candidate['provider'], candidate['model'])
         if not routing_session:
             routing_session = self.ai_service._routing_session(("user", candidate["uid"]), payload["messages"])
 

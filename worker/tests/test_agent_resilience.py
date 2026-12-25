@@ -435,11 +435,11 @@ class XianyuApiResilienceTests(unittest.TestCase):
         session.post.return_value = json_response(
             {"object": {"url": "https://cdn.example/uploaded.png"}}
         )
-        with tempfile.NamedTemporaryFile(suffix=".png") as image:
-            image.write(b"fake-image")
-            image.flush()
-
-            result = api.upload_media(image.name)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'sample.png')
+            with open(path, 'wb') as image:
+                image.write(b'fake-image')
+            result = api.upload_media(path)
 
         upload = session.post.call_args
         self.assertEqual(result["object"]["url"], "https://cdn.example/uploaded.png")

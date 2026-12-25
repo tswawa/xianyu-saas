@@ -20,10 +20,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "backend"))
 
-from ai_customer_service import AIService, AIServiceError
-from ai_provider_adapters import provider_token_usage
-from model_profiles import router
-from user_ai_connection import UserAIConnections
+from ai_customer_service import AIService, AIServiceError  # noqa: E402
+from ai_provider_adapters import provider_token_usage  # noqa: E402
+from model_profiles import router  # noqa: E402
+from user_ai_connection import UserAIConnections  # noqa: E402
 
 PATH = "/api/settings/ai/model-profiles"
 SCOPE = (1, 11, "shop-a")
@@ -209,7 +209,7 @@ class Profiles(unittest.TestCase):
         with self.assertRaises(AIServiceError) as error:
             self.chat()
         self.assertEqual(error.exception.code, "output_truncated")
-        self.assertEqual([item[0]["max_tokens"] for item in self.calls], [500, 4096])
+        self.assertEqual([item[0]["max_tokens"] for item in self.calls], [8192, 16384])
         self.assertEqual([item[1] for item in self.calls], [KEY, KEY])
         self.calls.clear()
         self.ai.resolver = lambda *args, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
@@ -217,6 +217,15 @@ class Profiles(unittest.TestCase):
             self.chat()
         self.assertEqual(error.exception.code, "address_unsafe")
         self.assertFalse(self.calls)
+
+    def test_truncated_then_unavailable_never_sends_a_third_request(self):
+        self.pair()
+        self.calls.clear()
+        self.answer = lambda model: TRUNCATED if len(self.calls) == 1 else (503, {})
+        with self.assertRaises(AIServiceError) as raised:
+            self.chat()
+        self.assertEqual(raised.exception.code, 'service_unavailable')
+        self.assertEqual([call[1] for call in self.calls], [KEY, KEY])
 
     def test_probes_agent_and_forwarder_are_single_destination(self):
         self.pair()

@@ -34,7 +34,7 @@
         <div class="storage-head">
           <h2 id="storageTitle">本店存储空间</h2>
           <button type="button" class="button button-compact button-secondary" data-refresh>
-            <svg class="icon" aria-hidden="true"><use href="/xianyu-saas/assets/icons.svg?v=20261224-04#refresh-cw"></use></svg>
+            <svg class="icon" aria-hidden="true"><use href="/xianyu-saas/assets/icons.svg?v=20261225-02#refresh-cw"></use></svg>
             <span>刷新占用</span>
           </button>
           <p data-total aria-live="polite"><span>总占用</span> <strong>—</strong></p>

@@ -1460,7 +1460,7 @@ def main():
         assert UpstreamHandler.seen["path"] == expected_path
         if provider == "openai_responses":
             assert UpstreamHandler.seen["payload"]["input"][0]["role"] == "system"
-            assert UpstreamHandler.seen["payload"]["max_output_tokens"] == 256
+            assert UpstreamHandler.seen["payload"]["max_output_tokens"] == 4096
         elif provider == "anthropic_messages":
             assert UpstreamHandler.seen["anthropic_key"] == api_key
             assert UpstreamHandler.seen["anthropic_version"] == "2023-06-01"

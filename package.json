@@ -1,6 +1,6 @@
 {
   "name": "xianyu-saas",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "private": true,
   "description": "按店铺账号隔离的闲鱼客服工作台、服务端与自动客服 worker",
   "license": "GPL-3.0-only",
@@ -25,7 +25,7 @@
     "test:release": "backend/.venv/bin/python tests/standalone-build-contract.py && backend/.venv/bin/python tests/release-bundle-contract.py && backend/.venv/bin/python tests/windows-package-contract.py",
     "test:settings": "backend/.venv/bin/python tests/user-ai-connection-contract.py && backend/.venv/bin/python tests/operations-tools-contract.py && backend/.venv/bin/python tests/operations-runtime-contract.py && backend/.venv/bin/python tests/operations-contract.py && backend/.venv/bin/python tests/settings-ops-api-contract.py && SAAS_UI_SCOPE=settings node tests/ui-check.mjs && SAAS_UI_SCOPE=ops node tests/ui-check.mjs",
     "test:p0": "backend/.venv/bin/python tests/control-plane-contract.py",
-    "test:ai": "backend/.venv/bin/python tests/ai-provider-adapters-contract.py && backend/.venv/bin/python tests/agent-provider-contract.py && backend/.venv/bin/python tests/ai-customer-service-contract.py",
+    "test:ai": "backend/.venv/bin/python tests/ai-provider-adapters-contract.py && backend/.venv/bin/python tests/ai-reasoning-contract.py && backend/.venv/bin/python tests/agent-provider-contract.py && backend/.venv/bin/python tests/ai-customer-service-contract.py",
     "test:resources": "backend/.venv/bin/python tests/resources-contract.py && backend/.venv/bin/python tests/resources-api-contract.py && SAAS_UI_SCOPE=dashboard node tests/ui-check.mjs && SAAS_UI_SCOPE=resources node tests/ui-check.mjs",
     "test:consumer": "backend/.venv/bin/python tests/job-consumer-contract.py",
     "test:async": "backend/.venv/bin/python tests/async-shop-sync-contract.py && backend/.venv/bin/python tests/catalog-sync-contract.py",

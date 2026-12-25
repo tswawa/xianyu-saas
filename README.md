@@ -159,14 +159,14 @@ AI 客服与规则客服分别控制启停。规则开启时先匹配关键词�
 
 ## 安装
 
-当前版本为 **[0.5.3](https://github.com/tswawa/xianyu-saas/releases/tag/v0.5.3)**。已接入内置更新器的 Docker 和 Ubuntu 用户可以点击工作台版本号检查更新。Windows 用户先退出托盘程序，再解压新版启动包。升级前请备份数据目录、配置和模型主密钥。
+当前版本为 **[0.5.4](https://github.com/tswawa/xianyu-saas/releases/tag/v0.5.4)**。已接入内置更新器的 Docker 和 Ubuntu 用户可以点击工作台版本号检查更新。Windows 用户先退出托盘程序，再解压新版启动包。升级前请备份数据目录、配置和模型主密钥。
 
 | 部署方式 | 下载 |
 | --- | --- |
-| Docker（推荐） | [源码安装包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.3/xianyu-saas-0.5.3-source.zip) |
-| Ubuntu x86_64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.3/xianyu-saas-0.5.3-linux-x86_64) |
-| Ubuntu ARM64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.3/xianyu-saas-0.5.3-linux-aarch64) |
-| Windows x64（本机独立版） | [Windows 启动包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.3/xianyu-saas-0.5.3-windows-x86_64.zip) |
+| Docker（推荐） | [源码安装包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.4/xianyu-saas-0.5.4-source.zip) |
+| Ubuntu x86_64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.4/xianyu-saas-0.5.4-linux-x86_64) |
+| Ubuntu ARM64 | [安装器](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.4/xianyu-saas-0.5.4-linux-aarch64) |
+| Windows x64（本机独立版） | [Windows 启动包](https://github.com/tswawa/xianyu-saas/releases/download/v0.5.4/xianyu-saas-0.5.4-windows-x86_64.zip) |
 
 安装请使用上表文件。其他清单与签名由程序处理；GitHub 自动生成的 “Source code” 归档不是这里的源码安装包。
 
@@ -179,7 +179,7 @@ AI 客服与规则客服分别控制启停。规则开启时先匹配关键词�
 需要 Linux Docker Engine 与 Compose 插件。Windows 用户请先启动 Docker Desktop，再在 WSL2 的 Linux 文件系统中运行以下命令。
 
 ```bash
-VERSION=0.5.3
+VERSION=0.5.4
 curl -fLO "https://github.com/tswawa/xianyu-saas/releases/download/v${VERSION}/xianyu-saas-${VERSION}-source.zip"
 unzip -q "xianyu-saas-${VERSION}-source.zip"
 cd "xianyu-saas-${VERSION}"
@@ -195,7 +195,7 @@ Docker 默认仅映射本机端口。远程访问、域名与 HTTPS 配置见[�
 支持 Ubuntu 22.04、24.04 和 Debian 12，需要 systemd。根据处理器架构选择 `x86_64` 或 `aarch64`。
 
 ```bash
-VERSION=0.5.3
+VERSION=0.5.4
 ARCH=x86_64  # ARM64 改为 aarch64
 curl -fLO "https://github.com/tswawa/xianyu-saas/releases/download/v${VERSION}/xianyu-saas-${VERSION}-linux-${ARCH}"
 chmod +x "xianyu-saas-${VERSION}-linux-${ARCH}"

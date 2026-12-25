@@ -21,7 +21,9 @@ _TEXT_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _URL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_MODEL_LENGTH = 200
 _MAX_CONTENT_LENGTH = 16_000
-_TRUNCATED_MESSAGE = "模型输出已达上限，未生成完整答复，请检查模型的思考设置或输出额度"
+TEXT_MAX_TOKENS = 16_384
+_TRUNCATED_MESSAGE = "模型输出已截断，未生成完整答复，请检查模型的思考设置或输出上限"
+_THINK_TAG_RE = re.compile(r"<\s*(/?)\s*(think|thinking|reasoning)\b[^<>]*>", re.IGNORECASE)
 
 
 class ProviderAdapterError(RuntimeError):
@@ -124,18 +126,22 @@ def _messages(payload: dict) -> list[dict[str, str]]:
     return result
 
 
-def _number(payload: dict, key: str, default: int | float | None = None) -> int | float | None:
-    value = payload.get(key, default)
-    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
-        return default
-    return value
+def _number(payload: dict, key: str) -> int | float | None:
+    value = payload.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return value if math.isfinite(value) else None
+    except OverflowError:
+        return None
 
 
-def _max_tokens(payload: dict, default: int = 1024) -> int:
-    value = _number(payload, "max_tokens", default)
-    if not isinstance(value, (int, float)):
-        return default
-    return max(1, min(int(value), 4096))
+def _max_tokens(payload: dict, default: int = 1024, key: str = "max_tokens") -> int:
+    # Clamp arbitrary-size integers before any conversion to float.
+    value = payload.get(key)
+    if type(value) is not int:
+        value = _number(payload, key)
+    return default if value is None else int(max(1, min(value, TEXT_MAX_TOKENS)))
 
 
 def normalize_base_url(value: Any, provider: Any, *, allow_http: bool = False) -> str:
@@ -232,11 +238,12 @@ def build_request(provider: Any, base_url: str, model: str, api_key: str, payloa
     endpoint = _endpoint(base_url, spec, clean_model)
     headers = _headers(spec, api_key)
     if spec.endpoint == "chat_completions":
+        budget_key = "max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"
         upstream = {
             "model": clean_model,
             "stream": False,
             "messages": messages,
-            "max_tokens": _max_tokens(payload, 512),
+            budget_key: _max_tokens(payload, 512, budget_key),
         }
         for key in ("temperature", "top_p", "frequency_penalty", "presence_penalty"):
             value = _number(payload, key)
@@ -244,8 +251,8 @@ def build_request(provider: Any, base_url: str, model: str, api_key: str, payloa
                 upstream[key] = value
         if isinstance(payload.get("reasoning_effort"), str) and payload["reasoning_effort"] in {"low", "medium", "high"}:
             upstream["reasoning_effort"] = payload["reasoning_effort"]
-        # DeepSeek V4 defaults to thinking. A tiny connection probe must not
-        # exhaust its output budget before producing the actual reply.
+        # Preserve the existing DeepSeek-specific preference without sending
+        # a thinking flag to unrelated OpenAI-compatible providers.
         if clean_model.lower() in {"deepseek-v4-flash", "deepseek-v4-pro"}:
             thinking = payload.get("thinking")
             if isinstance(thinking, dict) and thinking.get("type") in {"enabled", "disabled"}:
@@ -310,78 +317,186 @@ def build_request(provider: Any, base_url: str, model: str, api_key: str, payloa
     return {"url": endpoint, "headers": headers, "payload": upstream}
 
 
-def _text_from_content(value: Any) -> str:
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    if isinstance(value, list):
-        parts: list[str] = []
-        for block in value:
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") in {None, "text", "output_text"}:
-                text = block.get("text")
-                if isinstance(text, dict):
-                    text = text.get("value")
-                if isinstance(text, str) and text.strip():
-                    parts.append(text.strip())
-        if parts:
-            return "\n".join(parts)
-    raise ProviderAdapterError("response_invalid", "模型响应格式无效")
+def _invalid_reply() -> ProviderAdapterError:
+    return ProviderAdapterError("response_invalid", "模型没有返回有效的完整文字答复")
 
 
-def _chat_text(response: dict[str, Any]) -> str:
-    choices = response.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise ProviderAdapterError("response_invalid", "模型响应格式无效")
-    choice = choices[0]
-    message = choice.get("message")
-    if not isinstance(message, dict) or message.get("refusal") or choice.get("finish_reason") == "content_filter":
-        raise ProviderAdapterError("response_invalid", "模型没有返回可用答复")
-    # A truncated fragment may still be nonempty. Never normalize it into a completed reply.
-    if choice.get("finish_reason") == "length":
-        raise ProviderAdapterError("output_truncated", _TRUNCATED_MESSAGE)
-    return _text_from_content(message.get("content"))
+def _has_reasoning_tokens(usage: Any) -> bool:
+    if not isinstance(usage, dict):
+        return False
+    for details in (usage, usage.get("completion_tokens_details"), usage.get("output_tokens_details")):
+        if isinstance(details, dict):
+            count = details.get("reasoning_tokens")
+            if type(count) is int and 0 < count < 2**31:
+                return True
+    return False
 
 
-def _responses_text(response: dict[str, Any]) -> str:
-    if response.get("status") == "incomplete":
-        details = response.get("incomplete_details")
-        if isinstance(details, dict) and details.get("reason") == "max_output_tokens":
+def _visible_text(text: str) -> str:
+    # Scan the joined text so a thinking span can cross multiple text blocks.
+    parts, start, hidden = [], 0, None
+    for tag in _THINK_TAG_RE.finditer(text):
+        closing, name = tag.groups()
+        if closing:
+            if hidden != name.lower():
+                raise _invalid_reply()
+            start, hidden = tag.end(), None
+        else:
+            if hidden is not None:
+                raise _invalid_reply()
+            parts.append(text[start:tag.start()])
+            hidden = name.lower()
+    if hidden is not None:
+        raise _invalid_reply()
+    parts.append(text[start:])
+    return "".join(parts).strip()
+
+
+class _TextReply:
+    """Validate the whole turn before assigning a retryable text error."""
+
+    def __init__(self):
+        self.parts: list[str] = []
+        self.reasoning = False
+        self.truncated = False
+
+    def finish(self, reason: Any, *complete: str) -> None:
+        if not isinstance(reason, str):
+            raise _invalid_reply()
+        reason = reason.strip().lower()
+        if reason in ("length", "max_tokens", "max_completion_tokens", "max_output_tokens",
+                      "incomplete", "model_context_window_exceeded"):
+            self.truncated = True
+        elif reason not in complete:
+            # Includes content filters, refusal, tool calls and non-final states.
+            raise _invalid_reply()
+
+    def check(self, item: Any) -> None:
+        if not isinstance(item, dict) or item.get("error") or item.get("refusal"):
+            raise _invalid_reply()
+        if item.get("tool_calls") not in (None, []) or any(item.get(key) is not None for key in (
+            "function_call", "tool_call", "functionCall", "functionResponse", "executableCode", "codeExecutionResult",
+        )):
+            raise _invalid_reply()
+        filters = item.get("content_filter_results")
+        if isinstance(filters, dict) and any(isinstance(result, dict) and result.get("filtered")
+                                             for result in filters.values()):
+            raise _invalid_reply()
+        if 'native_finish_reason' in item:
+            native = item['native_finish_reason']
+            if isinstance(native, str):
+                native = native.strip().lower()
+                if native in ('length', 'max_tokens', 'max_output_tokens', 'max_completion_tokens'):
+                    self.truncated = True
+                elif native in ('content_filter', 'safety', 'refusal', 'tool_calls', 'function_call', 'error', 'blocked'):
+                    raise _invalid_reply()
+        if "finish_reason" in item:
+            if item['finish_reason'] is not None or not self.truncated:
+                self.finish(item["finish_reason"], "stop")
+        if "status" in item:
+            self.finish(item["status"], "completed")
+        details = item.get("incomplete_details")
+        if details is not None:
+            if not isinstance(details, dict):
+                raise _invalid_reply()
+            if "reason" in details:
+                self.finish(details["reason"])
+
+    def block(self, block: Any) -> None:
+        self.check(block)
+        kind = block.get("type")
+        if kind in ("reasoning", "reasoning_content", "reasoning_text", "thinking", "redacted_thinking", "thought"):
+            self.reasoning = True
+            return
+        if kind not in (None, "text", "output_text"):
+            raise _invalid_reply()
+        if block.get("thought") is True:
+            self.reasoning = True
+            return
+        text = block.get("text")
+        if isinstance(text, dict):
+            text = text.get("value")
+        if not isinstance(text, str) or block.get("thought", False) is not False:
+            raise _invalid_reply()
+        self.parts.append(text.strip())
+
+    def message(self, message: Any, key: str = "content", role: str = "assistant") -> None:
+        if message is None and self.truncated:
+            return  # A token limit can be reported before any message exists.
+        self.check(message)
+        if message.get("role", role) != role or message.get("type", "message") != "message":
+            raise _invalid_reply()
+        evidence = any(isinstance(message.get(name), str) and message[name].strip()
+                       for name in ("reasoning_content", "reasoning", "reasoning_text", "thinking"))
+        details = message.get("reasoning_details")
+        if isinstance(details, list) and any(isinstance(item, dict) and item for item in details):
+            evidence = True
+        self.reasoning |= evidence
+        if key not in message:
+            if not evidence and not self.truncated:
+                raise _invalid_reply()
+            return
+        value = message[key]
+        if value is None or value == []:
+            self.parts.append("")  # An explicit empty content slot, not a missing field.
+        elif isinstance(value, str):
+            self.parts.append(value.strip())
+        elif isinstance(value, list):
+            for block in value:
+                self.block(block)
+        else:
+            raise _invalid_reply()
+
+    def text(self, *, openai: bool, usage: Any) -> str:
+        if self.truncated:
             raise ProviderAdapterError("output_truncated", _TRUNCATED_MESSAGE)
-        raise ProviderAdapterError("response_invalid", "模型未完成答复")
-    output_text = response.get("output_text")
-    if isinstance(output_text, str) and output_text.strip():
-        return output_text.strip()
-    output = response.get("output")
-    if isinstance(output, list):
-        parts: list[str] = []
-        for item in output:
-            if not isinstance(item, dict):
-                continue
-            if item.get("type") == "output_text":
-                text = item.get("text")
-                if isinstance(text, str) and text.strip():
-                    parts.append(text.strip())
-                continue
-            content = item.get("content")
-            try:
-                parts.append(_text_from_content(content))
-            except ProviderAdapterError:
-                continue
-        if parts:
-            return "\n".join(parts)
+        raw = "\n".join(part for part in self.parts if part)
+        visible = _visible_text(raw)
+        if visible:
+            return visible
+        if openai:
+            if raw or self.reasoning or (self.parts and _has_reasoning_tokens(usage)):
+                raise ProviderAdapterError("reasoning_only", "模型只返回了推理内容，未生成答复正文，请检查思考设置或输出额度")
+            if self.parts:
+                raise ProviderAdapterError("empty_output", "模型返回的答复正文为空，请检查模型设置")
+        raise _invalid_reply()
 
-    # Some OpenAI-compatible gateways accept /responses requests but return a
-    # Chat Completions-shaped success body. Keep the request protocol strict,
-    # while accepting this common response compatibility shape.
-    return _chat_text(response)
+
+def _chat_text(response: dict, reply: _TextReply) -> None:
+    choices = response.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise _invalid_reply()
+    choice = choices[0]
+    reply.check(choice)
+    reply.message(choice.get("message"))
+
+
+def _responses_text(response: dict, reply: _TextReply) -> None:
+    # Structured output is authoritative. A convenience output_text field must
+    # never bypass an incomplete message, refusal, reasoning item or tool call.
+    output = response.get("output")
+    if output is not None and not isinstance(output, list):
+        raise _invalid_reply()
+    if output:
+        for item in output:
+            if isinstance(item, dict) and item.get("type", "message") == "message":
+                reply.message(item)
+            else:
+                reply.block(item)
+    elif "choices" in response:  # /responses gateways returning a Chat body
+        _chat_text(response, reply)
+    elif "output_text" in response:
+        reply.message(response, "output_text")
+    elif output == [] and _has_reasoning_tokens(response.get('usage')):
+        reply.reasoning = True
 
 
 def _normalized(text: str) -> dict[str, Any]:
-    clean = _clean_text(text, 32_000)
+    if len(text) > 32_000 or _TEXT_CONTROL_RE.search(text):
+        raise _invalid_reply()
     return {
         "object": "chat.completion",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": clean}, "finish_reason": "stop"}],
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
     }
 
 
@@ -433,28 +548,39 @@ def provider_token_usage(provider: Any, response: Any) -> dict[str, int | None]:
 
 def parse_response(provider: Any, response: Any) -> dict[str, Any]:
     spec = provider_spec(provider)
-    if not isinstance(response, dict):
-        raise ProviderAdapterError("response_invalid", "模型响应格式无效")
+    reply = _TextReply()
+    reply.check(response)
     if spec.endpoint == "chat_completions":
-        return _normalized(_chat_text(response))
-    if spec.endpoint == "responses":
-        return _normalized(_responses_text(response))
-    if spec.endpoint == "messages":
-        return _normalized(_text_from_content(response.get("content")))
-    if spec.endpoint == "generate_content":
+        _chat_text(response, reply)
+    elif spec.endpoint == "responses":
+        _responses_text(response, reply)
+    elif spec.endpoint == "messages":
+        if "stop_reason" in response:
+            reply.finish(response["stop_reason"], "end_turn", "stop_sequence")
+        reply.message(response)
+    elif spec.endpoint == "generate_content":
+        feedback = response.get("promptFeedback")
+        if isinstance(feedback, dict) and feedback.get("blockReason"):
+            raise _invalid_reply()
         candidates = response.get("candidates")
-        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
-            raise ProviderAdapterError("response_invalid", "模型响应格式无效")
-        content = candidates[0].get("content")
-        if not isinstance(content, dict):
-            raise ProviderAdapterError("response_invalid", "模型响应格式无效")
-        return _normalized(_text_from_content(content.get("parts")))
-    if spec.endpoint == "ollama_chat":
-        message = response.get("message")
-        if not isinstance(message, dict):
-            raise ProviderAdapterError("response_invalid", "模型响应格式无效")
-        return _normalized(_text_from_content(message.get("content")))
-    raise ProviderAdapterError("response_invalid", "模型响应格式无效")
+        if not isinstance(candidates, list) or not candidates:
+            raise _invalid_reply()
+        candidate = candidates[0]
+        reply.check(candidate)
+        if "finishReason" in candidate:
+            reply.finish(candidate["finishReason"], "stop")
+        ratings = candidate.get("safetyRatings")
+        if isinstance(ratings, list) and any(isinstance(rating, dict) and rating.get("blocked") for rating in ratings):
+            raise _invalid_reply()
+        reply.message(candidate.get("content"), "parts", "model")
+    elif spec.endpoint == "ollama_chat":
+        if "done_reason" in response:
+            reply.finish(response["done_reason"], "stop")
+        if response.get("done", True) is not True and not reply.truncated:
+            raise _invalid_reply()
+        reply.message(response.get("message"))
+    openai = spec.endpoint in ("chat_completions", "responses")
+    return _normalized(reply.text(openai=openai, usage=response.get("usage")))
 
 
 # Agent is a separate protocol: no customer-service text/token/history limits.
@@ -1033,7 +1159,8 @@ def build_agent_request(provider: Any, base_url: str, model: str, api_key: str,
     upstream = {"model": model, "stream": False}
     conversation, system = [], []
     native_ids = {}
-    dump = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    def dump(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
     def append_parts(role, parts, *, merge=False, field="content"):
         if merge and conversation and conversation[-1]["role"] == role:
@@ -1155,6 +1282,7 @@ def is_api_key_required(provider: Any) -> bool:
 __all__ = [
     "ProviderAdapterError",
     "ProviderSpec",
+    "TEXT_MAX_TOKENS",
     "build_request",
     "build_agent_request",
     "parse_agent_response",

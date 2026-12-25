@@ -6206,7 +6206,8 @@ async function checkReleaseNotice(browser, baseUrl) {
     assert.match(await page.locator("#releaseNoticeDialog").innerText(), /电子商务交流群/);
     assert.match(await page.locator("#releaseNoticeDialog").innerText(), /互相交流学习/);
     assert.equal(await page.locator("#releaseNoticeQQ").textContent(), "1125134674");
-    assert.equal(await page.locator("#releaseNoticeWechat").textContent(), "tswawa9595");
+    assert.equal(await page.locator('#releaseNoticeDialog .release-notice-contact').count(), 2);
+    assert.equal(await page.locator('#releaseNoticeDialog [data-release-copy]').count(), 1);
     assert.equal(await page.locator("#releaseNoticeGithub").getAttribute("href"), "https://github.com/tswawa/xianyu-saas");
     assert.equal(await page.locator("#releaseNoticeGithub").getAttribute("target"), "_blank");
     assert.equal(await page.locator("#releaseNoticeGithub").getAttribute("rel"), "noopener noreferrer");
@@ -6223,8 +6224,8 @@ async function checkReleaseNotice(browser, baseUrl) {
     await waitOpen();
     assert.equal(fixtures.releaseNoticeAckRequests.length, 0, "refreshing an unread notice must show it again");
     await page.locator('[data-release-copy="qq_group"]').click();
-    await page.locator('[data-release-copy="wechat_public_id"]').click();
-    assert.deepEqual(await page.evaluate(() => window.__noticeCopies), ["1125134674", "tswawa9595"]);
+    assert.deepEqual(await page.evaluate(() => window.__noticeCopies), ["1125134674"]);
+    assert.equal(await page.locator('#releaseNoticeCopyStatus').textContent(), 'QQ群号已复制');
     assert.equal(fixtures.releaseNoticeAckRequests.length, 0, "contact actions cannot acknowledge");
     assert.equal(await page.locator("#releaseNoticeDialog").isVisible(), true);
     const sizes = [{ width: 1920, height: 1080 }, { width: 1440, height: 900 }, { width: 1366, height: 768 }, { width: 1280, height: 720 }, { width: 1024, height: 768 }];

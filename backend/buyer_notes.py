@@ -323,8 +323,10 @@ def router(ctx) -> APIRouter:
         try:
             text = ctx.ai_service._chat(shop.scope, [
                 {'role': 'system', 'content': _FAQ}, {'role': 'user', 'content': transcript},
-            ], max_tokens=1000)
+            ])
         except ctx.AIServiceError as exc:
+            if exc.code in {'output_truncated', 'reasoning_only', 'empty_output', 'model_parameters'}:
+                raise HTTPException(502, str(exc)) from None
             if exc.status_code in (400, 401, 403, 409):
                 raise HTTPException(409, "请检查当前店铺的 AI 连接设置") from None
             raise HTTPException(502, "AI 整理失败，请稍后重试") from None

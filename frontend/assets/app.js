@@ -4,7 +4,7 @@
 
   const API_PREFIX = "/xianyu-saas";
   const QR_LOGIN_POLL_MS = 1500;
-  const ASSET_VERSION = "20261224-04";
+  const ASSET_VERSION = "20261225-02";
   const AI_TEXT_PLACEHOLDERS = new Set(["无", "暂无", "没有", "未填写", "待填写", "待补充", "占位", "n/a", "na", "none", "null", "todo", "tbd"]);
   const ICONS = API_PREFIX + "/assets/icons.svg?v=" + ASSET_VERSION + "#";
   // 旧版视图 key → 新版视图 key（历史会话/书签兜底）。
@@ -672,6 +672,9 @@
     service_unavailable: ["服务不可用", "badge-red", "模型服务暂不可用，请稍后重试"],
     invalid_response: ["响应无效", "badge-red", "模型服务返回了无法识别的响应"],
     output_truncated: ["输出不完整", "badge-amber", "模型输出已达上限，未生成完整答复，请检查模型的思考设置或输出额度"],
+    reasoning_only: ["缺少正文", "badge-amber", "模型只返回了思考内容，请检查思考设置和输出额度"],
+    empty_output: ["回复为空", "badge-amber", "模型没有返回答复正文，请检查模型设置"],
+    model_parameters: ["参数不兼容", "badge-amber", "模型不支持当前生成参数或输出额度，请检查模型限制"],
     response_invalid: ["响应无效", "badge-red", "模型服务返回了无法识别的响应"],
   };
 
@@ -8018,7 +8021,6 @@
     const community = data.community || {};
     text("#releaseNoticeGroupName", community.group_name || "电子商务交流群");
     text("#releaseNoticeQQ", community.qq_group || "1125134674");
-    text("#releaseNoticeWechat", community.wechat_public_id || "tswawa9595");
     setBusy($("#acknowledgeReleaseNotice"), notice.busy);
     if (dialog.open || document.querySelector('dialog[open]:not(#releaseNoticeDialog)')) return;
     notice.previousFocus = document.activeElement;
@@ -8102,9 +8104,8 @@
 
   async function copyReleaseContact(button) {
     const notice = state.releaseNotice;
-    const key = button.dataset.releaseCopy;
-    if (!releaseNoticeMatches(notice) || !["qq_group", "wechat_public_id"].includes(key)) return;
-    const value = String(notice.data?.community?.[key] || "").trim();
+    if (!releaseNoticeMatches(notice) || button.dataset.releaseCopy !== "qq_group") return;
+    const value = String(notice.data?.community?.qq_group || "").trim();
     if (!value) return;
     let copied = false;
     try { await navigator.clipboard.writeText(value); copied = true; } catch {}
@@ -8117,7 +8118,7 @@
       try { input.select(); copied = document.execCommand("copy"); } catch {} finally { input.remove(); }
     }
     if (releaseNoticeMatches(notice)) {
-      text("#releaseNoticeCopyStatus", copied ? (key === "qq_group" ? "QQ群号已复制" : "公众号 ID 已复制") : "复制失败");
+      text("#releaseNoticeCopyStatus", copied ? "QQ群号已复制" : "复制失败");
       button.focus({ preventScroll: true });
     }
   }
@@ -8863,7 +8864,7 @@
     return `
       <div class="ops-error-card">
         <div class="ops-error-head">
-          <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261224-04#circle-alert"></use></svg>
+          <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261225-02#circle-alert"></use></svg>
           <strong>${escapeHtml(err.message || "操作执行异常")}</strong>
         </div>
         <div class="ops-error-meta">${meta}</div>
@@ -9290,7 +9291,7 @@
       container.innerHTML = `
         <div class="ops-empty-panel">
           <div class="ops-empty-icon">
-            <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261224-04#sparkles"></use></svg>
+            <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261225-02#sparkles"></use></svg>
           </div>
           <h3>想了解店铺的哪些情况？</h3>
           <p>选个问题，或者直接在下面输入。交易数据以上次同步为准。</p>
@@ -9311,7 +9312,7 @@
       html += `
         <div class="ops-msg-wrap ops-msg-assistant">
           <div class="ops-bubble-assistant ops-run-progress">
-            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261224-04#refresh-cw"></use></svg>
+            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261225-02#refresh-cw"></use></svg>
             <span>正在加载运维历史记录…</span>
           </div>
         </div>
@@ -9412,7 +9413,7 @@
       html += `
         <div class="ops-msg-wrap ops-msg-assistant">
           <div class="ops-bubble-assistant ops-run-progress">
-            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261224-04#refresh-cw"></use></svg>
+            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261225-02#refresh-cw"></use></svg>
             <span>${escapeHtml(progressText)}</span>
           </div>
         </div>
@@ -9431,7 +9432,7 @@
       let retryBtn = "";
       if (isTerminalFailure && isRecoverable) {
         const runId = r.id || r.run_id;
-        retryBtn = `<button type="button" class="button button-secondary button-compact ops-retry-btn" data-retry-run="${escapeHtml(runId)}"><svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261224-04#refresh-cw"></use></svg><span>重试失败任务</span></button>`;
+        retryBtn = `<button type="button" class="button button-secondary button-compact ops-retry-btn" data-retry-run="${escapeHtml(runId)}"><svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261225-02#refresh-cw"></use></svg><span>重试失败任务</span></button>`;
       }
 
       html += `

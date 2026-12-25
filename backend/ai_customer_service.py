@@ -32,7 +32,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from account_storage import AccountStorage, AccountStorageError, DEFAULT_ACCOUNT_ID, normalize_account_key
+from account_storage import AccountStorage, AccountStorageError, normalize_account_key
 from ai_provider_adapters import (
     ProviderAdapterError,
     agent_json_loads,
@@ -43,8 +43,11 @@ from ai_provider_adapters import (
     normalize_base_url as normalize_provider_base_url,
     normalize_provider,
     parse_response,
-    provider_spec,
     provider_token_usage,
+)
+from ai_text_policy import (
+    GENERATION_TOKENS, MIN_RETRY_TIME, TEXT_MAX_TOKENS, TEXT_TIMEOUT,
+    customer_payload, parameter_correction, probe_payload,
 )
 from ai_reply_engine import (
     ReplyEngineError,
@@ -66,7 +69,7 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 # rejected body is reported explicitly; neither request nor response is cut.
 AGENT_MAX_REQUEST_BYTES = 64 * 1024 * 1024
 AGENT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
-_AGENT_DNS_SLOTS = threading.BoundedSemaphore(8)
+_DNS_SLOTS = threading.BoundedSemaphore(8)
 MAX_HISTORY = 20
 MAX_TEMPLATES = 50
 VERIFICATION_TTL_SECONDS = 300
@@ -112,6 +115,10 @@ ERROR_MESSAGES = {
     "transport_invalid": "模型服务安全连接或传输协议异常",
     "timeout": "模型服务响应超时",
     "response_invalid": "模型服务响应格式无效",
+    "output_truncated": "模型输出已截断，请检查思考设置或输出额度",
+    "reasoning_only": "模型只返回了思考内容，没有生成答复正文",
+    "empty_output": "模型没有返回答复正文，请检查模型设置",
+    "model_parameters": "模型不支持当前生成参数或输出额度，请检查模型限制",
     "service_unavailable": "模型服务暂时不可用",
     "item_not_found": "当前店铺中不存在该商品",
     "knowledge_stale": "商品知识需要重新复核",
@@ -127,6 +134,12 @@ class AIServiceError(RuntimeError):
         self.code = safe_code
         self.status_code = int(status_code)
         super().__init__(message or ERROR_MESSAGES.get(safe_code, "AI 服务暂时不可用"))
+
+
+class _TextParameterFailure(AIServiceError):
+    def __init__(self, corrected_payload):
+        self.corrected_payload = corrected_payload
+        super().__init__('model_parameters', 502)
 
 
 class _TransientTextFailure(AIServiceError):
@@ -995,11 +1008,14 @@ class AIService:
     ) -> tuple[int, bytes]:
         """Resolve, validate and connect to the same numeric address set.
 
-        Agent uses the identical TLS/SSRF framing with a larger explicit body
-        boundary and a total I/O deadline. Old callers keep their old defaults.
+        The deadline covers all candidate addresses and the entire response.
         """
-        parsed, addresses = resolved_target if resolved_target is not None else self._resolved_target(url, allow_loopback=allow_loopback)
         deadline = time.monotonic() + timeout
+        if resolved_target is None:
+            resolved_target = self._bounded_resolved_target(
+                url, allow_loopback=allow_loopback, timeout=min(10.0, timeout), agent=agent,
+            )
+        parsed, addresses = resolved_target
         maximum = AGENT_MAX_RESPONSE_BYTES if agent else MAX_RESPONSE_BYTES
         host = parsed.hostname or ""
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -1016,18 +1032,17 @@ class AIService:
             timer = None
             request_started = False
             try:
-                remaining = deadline - time.monotonic() if agent else timeout
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError()
                 raw_socket = socket.socket(family, socktype, protocol)
                 raw_socket.settimeout(remaining)
                 raw_socket.connect(sockaddr)
                 connected_socket = raw_socket
-                if agent:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError()
-                    raw_socket.settimeout(remaining)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                raw_socket.settimeout(remaining)
                 if parsed.scheme == "https":
                     connected_socket = ssl.create_default_context().wrap_socket(
                         raw_socket, server_hostname=host
@@ -1040,28 +1055,28 @@ class AIService:
                 # and default TLS certificate verification.
                 connection = http.client.HTTPConnection(host, port, timeout=remaining)
                 connection.sock = connected_socket
-                if agent:
-                    # Socket idle timeouts alone do not bound a trickling HTTP
-                    # header/body. Abort that exact pinned socket at deadline.
-                    def expire(sock=connected_socket):
-                        try:
-                            sock.shutdown(socket.SHUT_RDWR)
-                        except (OSError, AttributeError):
-                            pass
-                        try:
-                            sock.close()
-                        except OSError:
-                            pass
-                    timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
-                    timer.daemon = True
-                    timer.start()
+                # An idle timeout does not stop a server trickling bytes.
+                def expire(sock=connected_socket):
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except (OSError, AttributeError):
+                        pass
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
+                timer.daemon = True
+                timer.start()
                 if before_send is not None:
                     before_send()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError()
                 request_started = True
                 connection.request("POST", target, body=body, headers=request_headers)
                 response = connection.getresponse()
                 response_body = response.read(maximum + 1)
-                if agent and time.monotonic() >= deadline:
+                if time.monotonic() >= deadline:
                     raise TimeoutError()
                 if len(response_body) > maximum:
                     if agent:
@@ -1083,7 +1098,9 @@ class AIService:
                     raise AgentProviderError("timeout", 504, "模型传输达到总 I/O 超时，未自动重试", source="transport") from None
                 if agent and request_started:
                     raise AgentProviderError("transport_failed", 502, "模型请求已发出但传输失败，未自动重试", source="transport") from None
-                if not agent and isinstance(exc, (ssl.SSLError, http.client.HTTPException)):
+                if not agent and time.monotonic() >= deadline:
+                    raise _TransientTextFailure('timeout', 504) from None
+                if not agent and (request_started or isinstance(exc, (ssl.SSLError, http.client.HTTPException))):
                     raise AIServiceError("transport_invalid", 502) from None
                 last_error = exc
             finally:
@@ -1130,29 +1147,45 @@ class AIService:
         routing_session: str, before_retry: Callable[[], None], usage_user_id: int | None = None,
         deadline: float | None = None,
     ) -> str:
-        """Retry a truncated text generation once, never a tool call or forwarded payload."""
-        timeout = 60 if deadline is None else max(1, deadline - time.monotonic())
+        """One bounded retry for generated text only, with the original route and revision."""
         if deadline is None:
-            deadline = time.monotonic() + 40  # Worker waits 45s for the internal HTTP reply.
-        try:
-            result = self._request_json(
-                provider, base_url, model, api_key, payload, routing_session=routing_session,
-                usage_user_id=usage_user_id, timeout=timeout, before_send=before_retry,
-            )
-        except AIServiceError as exc:
-            if (exc.code != "output_truncated" or provider != "openai_chat_completions"
-                    or payload["max_tokens"] >= 4096):
-                raise
-            before_retry()
+            deadline = time.monotonic() + TEXT_TIMEOUT
+        corrected = False
+        for attempt in range(2):
             remaining = deadline - time.monotonic()
-            if remaining < 5:
-                raise
-            result = self._request_json(
-                provider, base_url, model, api_key, {**payload, "max_tokens": 4096},
-                routing_session=routing_session, timeout=remaining,
-                usage_user_id=usage_user_id, before_send=before_retry,
-            )
-        return self._response_text(result)
+            if remaining <= 0:
+                raise AIServiceError('timeout', 504)
+            try:
+                result = self._request_json(
+                    provider, base_url, model, api_key, payload, routing_session=routing_session,
+                    usage_user_id=usage_user_id, timeout=remaining, before_send=before_retry,
+                )
+            except AIServiceError as exc:
+                if attempt:
+                    # A failed retry must not start another generation on a backup.
+                    if corrected and exc.code == 'provider_rejected':
+                        raise AIServiceError('model_parameters', 502) from None
+                    if isinstance(exc, _TransientTextFailure):
+                        raise AIServiceError(exc.code, exc.status_code) from None
+                    raise
+                if isinstance(exc, _TextParameterFailure):
+                    corrected = True
+                    payload = exc.corrected_payload
+                elif exc.code in {'output_truncated', 'reasoning_only', 'empty_output'}:
+                    key = 'max_completion_tokens' if 'max_completion_tokens' in payload else 'max_tokens'
+                    if payload.get(key, 0) >= TEXT_MAX_TOKENS:
+                        raise
+                    payload = {**payload, key: TEXT_MAX_TOKENS}
+                else:
+                    raise
+                before_retry()
+                if deadline - time.monotonic() < MIN_RETRY_TIME:
+                    raise
+                continue
+            if time.monotonic() >= deadline:
+                raise AIServiceError('timeout', 504)
+            return self._response_text(result)
+        raise AIServiceError('response_invalid', 502)
 
     def _request_json(
         self, provider: str, base_url: str, model: str, api_key: str, payload: dict, *,
@@ -1211,6 +1244,10 @@ class AIService:
             raise _TransientTextFailure("timeout", 504)
         if status_code in {500, 502, 503, 504}:
             raise _TransientTextFailure("service_unavailable", 503)
+        if status_code in (400, 422) and before_send is not None and not fallback:
+            adjusted = parameter_correction(clean_provider, payload, body)
+            if adjusted is not None:
+                raise _TextParameterFailure(adjusted)
         if status_code < 200 or status_code >= 300:
             raise AIServiceError("provider_rejected", 502)
         try:
@@ -1219,12 +1256,14 @@ class AIService:
             return parse_response(clean_provider, result)
         except ProviderAdapterError as exc:
             raise AIServiceError(exc.code, 502, str(exc)) from exc
-        except (UnicodeError, json.JSONDecodeError) as exc:
+        except (UnicodeError, ValueError, RecursionError) as exc:
             raise AIServiceError("response_invalid", 502) from exc
 
-    def _agent_resolved_target(self, url: str, *, allow_loopback: bool, timeout: float):
+    def _bounded_resolved_target(self, url: str, *, allow_loopback: bool, timeout: float, agent: bool):
         """Bound Windows getaddrinfo without permitting unbounded stuck threads."""
-        if not _AGENT_DNS_SLOTS.acquire(blocking=False):
+        if not _DNS_SLOTS.acquire(blocking=False):
+            if not agent:
+                raise AIServiceError('service_unavailable', 503)
             raise AgentProviderError("dns_busy", 503, "安全 DNS 解析通道暂忙，请稍后重试", source="transport")
         complete = threading.Event()
         result = []
@@ -1235,20 +1274,28 @@ class AIService:
             except Exception as exc:
                 result.append((False, exc))
             finally:
-                _AGENT_DNS_SLOTS.release()
+                _DNS_SLOTS.release()
                 complete.set()
 
-        thread = threading.Thread(target=resolve, name="agent-safe-dns", daemon=True)
+        thread = threading.Thread(target=resolve, name="model-safe-dns", daemon=True)
         try:
             thread.start()
         except RuntimeError:
-            _AGENT_DNS_SLOTS.release()
+            _DNS_SLOTS.release()
+            if not agent:
+                raise AIServiceError('service_unavailable', 503) from None
             raise AgentProviderError("dns_busy", 503, "安全 DNS 解析暂时无法启动", source="transport") from None
         if not complete.wait(timeout):
+            if not agent:
+                raise _TransientTextFailure('timeout', 504)
             raise AgentProviderError("dns_timeout", 504, "安全 DNS 解析超时，未发出模型请求", source="transport")
         ok, value = result[0]
         if ok:
             return value
+        if not agent:
+            if isinstance(value, AIServiceError):
+                raise value
+            raise AIServiceError('service_unavailable', 503) from None
         if isinstance(value, AIServiceError) and value.code in {"address_unsafe", "dns_fake_ip"}:
             raise AgentProviderError(value.code, 502, ERROR_MESSAGES[value.code], source="application") from None
         raise AgentProviderError("dns_failed", 502, "模型地址的安全 DNS 解析失败，未发出请求", source="transport") from None
@@ -1279,7 +1326,7 @@ class AIService:
         # These values bound network I/O only, not generated tokens or history.
         timeout = 120.0
         started = time.monotonic()
-        target = self._agent_resolved_target(request_data["url"], allow_loopback=allow_loopback, timeout=10.0)
+        target = self._bounded_resolved_target(request_data["url"], allow_loopback=allow_loopback, timeout=10.0, agent=True)
         response_headers = {}
         status = 200
         try:
@@ -1492,16 +1539,7 @@ class AIService:
             normalized_url,
             clean_model,
             candidate_key,
-            {
-                "messages": [
-                    {"role": "system", "content": "Return only OK."},
-                    {"role": "user", "content": "Connection test."},
-                ],
-                "max_tokens": 256 if clean_provider == "openai_responses" else 32,
-                "temperature": 0,
-                **({"thinking": {"type": "disabled"}} if clean_provider == "openai_chat_completions"
-                   and clean_model.lower() in {"deepseek-v4-flash", "deepseek-v4-pro"} else {}),
-            },
+            probe_payload(clean_provider, clean_model),
             routing_session=self._routing_session(scope, [{"role": "user", "content": "Connection test."}]),
             before_retry=check_revision,
         )
@@ -2105,14 +2143,16 @@ class AIService:
             })
         return versions[-MAX_HISTORY:]
 
-    def _chat(self, scope, messages: list[dict], *, max_tokens: int = 500) -> str:
+    def _chat(self, scope, messages: list[dict], *, max_tokens: int = GENERATION_TOKENS,
+              deadline: float | None = None) -> str:
         generation = self._connection_generation(scope)
         connection = self.get_runtime_connection(*scope)
         uid = scope[0]
         profiles = self.model_profiles if generation[0] == "user" else None
         route = profiles.route(uid, generation[1]) if profiles is not None else None
         session = self._routing_session(scope, messages)
-        deadline = time.monotonic() + 40
+        if deadline is None:
+            deadline = time.monotonic() + TEXT_TIMEOUT
 
         def check_route():
             self._ensure_connection_generation(scope, generation)
@@ -2120,18 +2160,13 @@ class AIService:
                 raise AIServiceError("revision_conflict", 409)
 
         def payload_for(target):
-            payload = {"stream": False, "messages": messages,
-                       "temperature": 0.2, "max_tokens": max(1, min(int(max_tokens), 1200))}
-            if (target["provider"] == "openai_chat_completions"
-                    and target["model"].lower() in {"deepseek-v4-flash", "deepseek-v4-pro"}):
-                payload["thinking"] = {"type": "disabled"}
-            return payload
+            return customer_payload(target['provider'], target['model'], messages, max_tokens=max_tokens)
 
         try:
             text = self._request_customer_text(
                 connection["provider"], connection["base_url"], connection["model"], connection["api_key"],
                 payload_for(connection), routing_session=session, before_retry=check_route, usage_user_id=uid,
-                deadline=deadline - 15 if route and route[1] else None,
+                deadline=deadline - 15 if route and route[1] else deadline,
             )
         except _TransientTextFailure:
             # Only this internal text path may send the same input to a second
@@ -2141,12 +2176,14 @@ class AIService:
             check_route()
             other = profiles.secondary(uid, generation[1], route)
             remaining = deadline - time.monotonic()
-            if remaining < 5:
+            if remaining < MIN_RETRY_TIME:
                 raise
             result = self._request_json(
                 other["provider"], other["base_url"], other["model"], other["api_key"], payload_for(other),
                 routing_session=session, timeout=remaining, before_send=check_route, usage_user_id=uid, fallback=True,
             )
+            if time.monotonic() >= deadline:
+                raise AIServiceError('timeout', 504)
             text = self._response_text(result)
         check_route()
         return text
@@ -2171,7 +2208,7 @@ class AIService:
                     _prompt_product_facts(product), ensure_ascii=False, separators=(",", ":")
                 ),
             },
-        ], max_tokens=1_000)
+        ])
         preview = _generated_knowledge(text)
         return {"content": preview["content"], "saved": False}
 
@@ -2232,9 +2269,10 @@ class AIService:
         recent_assistant_replies: list[str] | None = None,
     ) -> dict:
         clean_store = normalize_store_config(store_config)
+        deadline = time.monotonic() + TEXT_TIMEOUT
         return generate_reply_decision(
             compiled,
-            lambda messages: self._chat(scope, messages, max_tokens=700),
+            lambda messages: self._chat(scope, messages, deadline=deadline),
             forbidden_claims=clean_store["forbidden_claims"],
             recent_assistant_replies=recent_assistant_replies,
         )

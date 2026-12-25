@@ -18,9 +18,12 @@ def release_notice_content():
         raise ValueError("invalid release notice")
     current = version_payload()["version"]
     highlights = content["highlights"] if content.get("version") == current else []
+    community = {key: content['community'][key] for key in (
+        'group_name', 'group_description', 'qq_group', 'author', 'github_url'
+    ) if key in content['community']}
     return {"version": current, "product_name": content["product_name"],
             "highlights": highlights, "notes": local_release_notes() if not highlights else "",
-            "community": content["community"]}
+            "community": community}
 
 
 def release_notice_payload(db, user_id):

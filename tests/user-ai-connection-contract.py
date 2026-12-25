@@ -142,7 +142,7 @@ class UserConnectionContracts(unittest.TestCase):
         call = self.calls[-1]
         self.assertTrue(call["url"].endswith("/v1/chat/completions"))
         self.assertEqual(call["payload"]["messages"][0]["content"], "Return only OK.")
-        self.assertEqual(call["payload"]["max_tokens"], 32)
+        self.assertEqual(call["payload"]["max_tokens"], 4096)
         expected_session = self.ai._routing_session(("user", 1), [{"role": "user", "content": "Connection test."}])
         self.assertEqual(call["headers"]["x-opencode-session"], expected_session)
         self.assertTrue(expected_session.startswith("saas-"))
@@ -507,7 +507,7 @@ class UserConnectionContracts(unittest.TestCase):
 
         self.ai.requester = truncated_then_ok
         self.verified_config()
-        self.assertEqual([call["payload"]["max_tokens"] for call in self.calls], [32, 4096])
+        self.assertEqual([call["payload"]["max_tokens"] for call in self.calls], [4096, 16384])
         self.assertEqual(self.calls[0]["headers"], self.calls[1]["headers"])
         self.assertEqual(self.calls[0]["payload"]["messages"], self.calls[1]["payload"]["messages"])
 
@@ -524,7 +524,74 @@ class UserConnectionContracts(unittest.TestCase):
         self.assertFalse(self.shared.initialized(2))
         self.error("output_truncated", lambda: self.ai._chat(
             (1, 11, "shop-a"), [{"role": "user", "content": "你好"}], max_tokens=700), 502)
-        self.assertEqual([call["payload"]["max_tokens"] for call in self.calls], [32, 4096, 700, 4096])
+        self.assertEqual([call["payload"]["max_tokens"] for call in self.calls], [4096, 16384, 700, 16384])
+
+    def test_explicit_parameter_errors_get_one_safe_correction(self):
+        cases = [
+            ({'code':'unsupported_parameter', 'param':'max_tokens',
+              'message':"Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."},
+             {'max_completion_tokens':4096}),
+            ({'param':'temperature', 'code':'unsupported_value', 'message':'Only the default is supported'},
+             {'max_tokens':4096}),
+            ({'message':'max_tokens too large: this model supports at most 1536 output tokens'},
+             {'max_tokens':1536, 'temperature':0}),
+            ({'code':'context_length_exceeded', 'message':'Maximum context length reached.'},
+             {'max_tokens':2048, 'temperature':0}),
+        ]
+        for error, correction in cases:
+            with self.subTest(error=error):
+                self.calls.clear()
+                def reject_then_ok(url, key, payload, headers):
+                    normal = self.requester(url, key, payload, headers)
+                    if len(self.calls) == 1:
+                        return 400, json.dumps({'error':error}).encode()
+                    return normal
+                self.ai.requester = reject_then_ok
+                self.verified_config()
+                first, second = self.calls
+                self.assertEqual(first['headers'], second['headers'])
+                self.assertEqual(first['payload']['messages'], second['payload']['messages'])
+                self.assertEqual({k:v for k,v in second['payload'].items() if k not in ('model','messages','stream')}, correction)
+
+    def test_empty_openai_body_is_bounded_and_unknown_errors_are_not_retried(self):
+        self.saved()
+        self.calls.clear()
+        for response, code, count in [
+            ({'choices':[{'message':{'content':' '}}]}, 'empty_output', 2),
+            ({'choices':[{'message':{'content':'','reasoning_content':'private'}}]}, 'reasoning_only', 2),
+            ({'choices':[{'finish_reason':'content_filter','message':{'content':''}}]}, 'response_invalid', 1),
+            ({'choices':[{'message':{'content':'','tool_calls':[{}]}}]}, 'response_invalid', 1),
+            ((400, {'error':{'message':'invalid model '+CONFIG['api_key']}}), 'provider_rejected', 1),
+            ((422, {'error':{'message':'unsupported parameter max_tokens, use max_completion_tokens'}}), 'model_parameters', 2),
+            ((400, {'error':{'code':'content_policy_violation','message':'max_tokens too high'}}), 'provider_rejected', 1),
+        ]:
+            with self.subTest(code=code, count=count):
+                self.calls.clear()
+                def always(url, key, payload, headers):
+                    self.requester(url,key,payload,headers)
+                    return response
+                self.ai.requester = always
+                self.error(code, lambda: self.verified_config(uid=2), 502)
+                self.assertEqual(len(self.calls), count)
+                self.assertFalse(self.shared.initialized(2))
+        self.calls.clear()
+        self.ai.requester = self.requester
+        self.ai._chat((1,11,'shop-a'), [{'role':'user','content':'测试'}], max_tokens=65536)
+        self.assertEqual(self.calls[-1]['payload']['max_tokens'],16384)
+
+    def test_no_retry_after_deadline_or_max_budget(self):
+        self.saved()
+        self.calls.clear()
+        def truncated(url,key,payload,headers):
+            self.requester(url,key,payload,headers)
+            return {'choices':[{'finish_reason':'length','message':{'content':'partial'}}]}
+        self.ai.requester = truncated
+        with patch('ai_customer_service.time.monotonic',return_value=100):
+            for tokens,deadline in [(8192,104), (16384,140)]:
+                self.calls.clear()
+                self.error('output_truncated', lambda: self.ai._chat((1,11,'shop-a'),
+                    [{'role':'user','content':'测试'}], max_tokens=tokens,deadline=deadline), 502)
+                self.assertEqual(len(self.calls),1)
 
     def test_truncated_connection_probe_does_not_retry_after_settings_change(self):
         self.saved()
@@ -548,7 +615,7 @@ class UserConnectionContracts(unittest.TestCase):
             self.verified_config(model=model)
             self.assertEqual(self.calls[-1]["payload"]["thinking"], {"type": "disabled"})
         self.verified_config(provider="openai_responses")
-        self.assertEqual(self.calls[-1]["payload"]["max_output_tokens"], 256)
+        self.assertEqual(self.calls[-1]["payload"]["max_output_tokens"], 4096)
         self.verified_config(routing_session="contract-session")
         self.assertEqual(self.calls[-1]["headers"]["x-opencode-session"], "contract-session")
         self.error("invalid_payload", lambda: self.shared.test(1, **CONFIG, expected_revision=0,

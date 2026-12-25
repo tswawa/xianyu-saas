@@ -1,17 +1,16 @@
 {
-  "version": "0.5.3",
+  "version": "0.5.4",
   "product_name": "闲鱼多店铺助手",
   "highlights": [
-    {"icon": "package-check", "title": "全店自动同步", "description": "店铺运行时默认每 5 分钟同步一次，关闭网页也能继续。在平台订单页可调整全店周期。"},
-    {"icon": "message-square-text", "title": "新商品咨询自动补查", "description": "先收到消息时会提前核对商品归属，确认是本店咨询后自动显示。重连后尝试补查近期会话。"},
-    {"icon": "box", "title": "工作台局部更新", "description": "商品、会话和交易有变化时自动更新对应内容，保留正在编辑的回复和商品知识草稿。"},
-    {"icon": "bell", "title": "评价状态更清楚", "description": "交易详情区分手动和自动评价，显示可识别的失败原因。平台明确拒绝后不再重复提交。"}
+    {"icon": "layers", "title": "推理模型有更多输出空间", "description": "连接测试起始额度为 4,096 Token，客服、沙盘和知识整理为 8,192 Token，单次最高 16,384 Token。"},
+    {"icon": "shield-check", "title": "避免发送半截回复", "description": "识别被截断的答复和只有思考内容的回复。时间充足时最多再试一次，仍不完整就不发送。"},
+    {"icon": "wifi", "title": "兼容更多模型接口", "description": "模型明确拒绝部分参数或输出额度时，系统会尝试调整。测试失败时可以看到更具体的提示。"},
+    {"icon": "clock", "title": "减少工作台等待", "description": "模型生成回复时，工作台可以继续处理其他请求。首次生成和重试共用超时时间。"}
   ],
   "community": {
     "group_name": "电子商务交流群",
     "group_description": "互相交流学习",
     "qq_group": "1125134674",
-    "wechat_public_id": "tswawa9595",
     "author": "tswawa",
     "github_url": "https://github.com/tswawa/xianyu-saas"
   }

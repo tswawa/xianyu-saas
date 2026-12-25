@@ -46,7 +46,8 @@ def main():
     assert notice["version"] == current and notice["acknowledged"] is False and notice["acknowledged_at"] is None
     assert len(notice["highlights"]) == 4
     assert notice["community"]["qq_group"] == "1125134674"
-    assert notice["community"]["wechat_public_id"] == "tswawa9595"
+    assert set(notice['community']) == {'group_name', 'group_description', 'qq_group', 'author', 'github_url'}
+    assert notice['community']['author'] == 'tswawa'
     assert notice["community"]["github_url"] == "https://github.com/tswawa/xianyu-saas"
     for _ in range(3): assert first.get("/api/version/notice").json()["acknowledged"] is False
     assert app.db.con.total_changes == initial_changes, "reading or displaying cannot acknowledge a release"

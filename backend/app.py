@@ -32,6 +32,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -6309,8 +6310,10 @@ async def internal_ai_reply(request: Request):
     except (json.JSONDecodeError, ValueError) as exc:
         raise HTTPException(400, "请求体无效") from exc
     try:
-        return ai_service.reply(
-            user_id,
+        # The provider transport is blocking. Keep sync notifications, Worker
+        # health checks and other shops responsive during long generations.
+        return await run_in_threadpool(
+            ai_service.reply, user_id,
             int(account["id"]),
             token_account_key,
             message=body.message,
@@ -6361,8 +6364,8 @@ async def internal_chat(request: Request):
     except json.JSONDecodeError as exc:
         raise HTTPException(400, "请求体不是有效 JSON") from exc
     try:
-        status_code, body = platform_forward(
-            payload,
+        status_code, body = await run_in_threadpool(
+            platform_forward, payload,
             user_id=user_id,
             shop_account_id=account["id"],
             account_key=token_account_key,
