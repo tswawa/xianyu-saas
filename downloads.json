@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "repository": "tswawa/xianyu-saas",
-  "total": 1797,
-  "display": "1,797+",
+  "total": 1808,
+  "display": "1,808+",
   "assets": {
     "844211217": {
       "tag": "v0.5.1",
@@ -194,11 +194,11 @@
     },
     "939400926": {
       "tag": "v0.5.4",
-      "downloads": 5
+      "downloads": 6
     },
     "939400928": {
       "tag": "v0.5.4",
-      "downloads": 5
+      "downloads": 6
     },
     "939400931": {
       "tag": "v0.5.4",
@@ -234,7 +234,7 @@
     },
     "939401085": {
       "tag": "v0.5.4",
-      "downloads": 6
+      "downloads": 7
     },
     "939495927": {
       "tag": "v0.5.4",
@@ -242,27 +242,83 @@
     },
     "939495931": {
       "tag": "v0.5.4",
-      "downloads": 8
+      "downloads": 12
     },
     "939495958": {
       "tag": "v0.5.4",
-      "downloads": 2
+      "downloads": 3
     },
     "939495925": {
       "tag": "v0.5.4",
-      "downloads": 2
+      "downloads": 3
     },
     "939401087": {
       "tag": "v0.5.4",
-      "downloads": 4
+      "downloads": 5
     },
     "939401125": {
       "tag": "v0.5.4",
-      "downloads": 4
+      "downloads": 5
     },
     "939401148": {
       "tag": "v0.5.4",
       "downloads": 4
+    },
+    "945623953": {
+      "tag": "v0.5.5",
+      "downloads": 0
+    },
+    "945623962": {
+      "tag": "v0.5.5",
+      "downloads": 0
+    },
+    "945623964": {
+      "tag": "v0.5.5",
+      "downloads": 0
+    },
+    "945623956": {
+      "tag": "v0.5.5",
+      "downloads": 0
+    },
+    "945623955": {
+      "tag": "v0.5.5",
+      "downloads": 0
+    },
+    "945624022": {
+      "tag": "v0.5.5",
+      "downloads": 0
+    },
+    "945624026": {
+      "tag": "v0.5.5",
+      "downloads": 0
+    },
+    "945624043": {
+      "tag": "v0.5.5",
+      "downloads": 0
+    },
+    "945624041": {
+      "tag": "v0.5.5",
+      "downloads": 0
+    },
+    "945624078": {
+      "tag": "v0.5.5",
+      "downloads": 0
+    },
+    "945624108": {
+      "tag": "v0.5.5",
+      "downloads": 0
+    },
+    "945624141": {
+      "tag": "v0.5.5",
+      "downloads": 0
+    },
+    "945624143": {
+      "tag": "v0.5.5",
+      "downloads": 0
+    },
+    "945624193": {
+      "tag": "v0.5.5",
+      "downloads": 0
     }
   }
 }
