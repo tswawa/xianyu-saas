@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "repository": "tswawa/xianyu-saas",
-  "total": 1868,
-  "display": "1,868+",
+  "total": 1874,
+  "display": "1,874+",
   "assets": {
     "844211217": {
       "tag": "v0.5.1",
@@ -322,19 +322,19 @@
     },
     "945727224": {
       "tag": "v0.5.5",
-      "downloads": 2
+      "downloads": 4
     },
     "945727228": {
       "tag": "v0.5.5",
-      "downloads": 7
+      "downloads": 9
     },
     "945727218": {
       "tag": "v0.5.5",
-      "downloads": 2
+      "downloads": 3
     },
     "945727230": {
       "tag": "v0.5.5",
-      "downloads": 2
+      "downloads": 3
     }
   }
 }
