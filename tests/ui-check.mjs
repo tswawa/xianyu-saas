@@ -7469,6 +7469,7 @@ async function run() {
     const createRuleResponse = page.waitForResponse((response) => response.url().endsWith("/api/automation") && response.request().method() === "PUT");
     await page.click("#saveReplyRuleButton");
     await createRuleResponse;
+    await page.waitForFunction(() => document.querySelectorAll('#replyRuleList .rule-row').length === 2);
     assert.equal(await page.locator("#replyRuleList .rule-row").count(), 2);
     assert.equal(fixtures.automation.rules[1].name, "价格咨询");
     assert.equal(fixtures.automation.rules[1].item_id, "100002");
@@ -7491,6 +7492,8 @@ async function run() {
     const deleteRuleResponse = page.waitForResponse((response) => response.url().endsWith("/api/automation") && response.request().method() === "PUT");
     await page.click("#confirmAction");
     await deleteRuleResponse;
+    // Response headers can arrive before the UI consumes the JSON and renders the new list.
+    await page.waitForFunction(() => document.querySelectorAll('#replyRuleList .rule-row').length === 1);
     assert.equal(await page.locator("#replyRuleList .rule-row").count(), 1);
     assert.equal(fixtures.automation.rules.length, 1, "rule deletion is persisted immediately");
 

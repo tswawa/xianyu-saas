@@ -43,7 +43,7 @@ jobs:
           commit=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
           git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
           # A later test correction may be used to validate the same application.
-          git diff --quiet "$commit" "$GITHUB_SHA" -- . ':(exclude)tests/workbench-modules-ui.py' ':(exclude).github/workflows/windows-release.yml'
+          git diff --quiet "$commit" "$GITHUB_SHA" -- . ':(exclude)tests/workbench-modules-ui.py' ':(exclude)tests/ui-check.mjs' ':(exclude).github/workflows/windows-release.yml'
           git checkout --detach "$commit"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
