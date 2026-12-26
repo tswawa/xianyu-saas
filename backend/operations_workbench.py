@@ -86,7 +86,10 @@ def _notification_status(db, run):
         rows = db.con.execute('''SELECT kind,created_at,results FROM notification_events
             WHERE user_id=? AND account_id=? ORDER BY id DESC LIMIT 10''', scope).fetchall()
     options = json.loads(settings['options']) if settings else {}
-    channels = ('qq', 'wecom')
+    channels = ('qq', 'wecom', 'smtp')
+    enabled_channels = set(options.get('channels', []))
+    if options.get('smtp_ref') != run['account_ref']:
+        enabled_channels.discard('smtp')
     history = []
     for row in rows:
         results = json.loads(row['results'])
@@ -94,7 +97,7 @@ def _notification_status(db, run):
         if row['kind'] in notification_events.MESSAGES or row['kind'] == 'test':
             history.append({'kind': row['kind'], 'time': _time(row['created_at']), 'channels': outcomes})
     return {'enabled': bool(settings and settings['enabled']),
-            'channels': {k: k in options.get('channels', []) for k in channels},
+            'channels': {k: k in enabled_channels for k in channels},
             'events': [k for k in notification_events.MESSAGES if k in options.get('events', [])],
             'recent': history}, '已检查本店通知开关和最近 10 条记录'
 

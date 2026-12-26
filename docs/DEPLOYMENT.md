@@ -2,9 +2,9 @@
 
 本文档介绍两种部署方式：**Docker Compose（推荐）**与 **Ubuntu 原生安装**。Windows 用户使用 Docker Desktop 运行同一套 Docker 部署。
 
-## v0.5.4 更新说明
+## v0.5.5 更新说明
 
-- 连接测试、客服和知识整理支持更高的推理模型输出额度，遇到截断时可能额外调用一次模型。详见 [AI 客服说明](AI-CUSTOMER-SERVICE-REQUIREMENTS.md)。
+- 新增邮件通知。请确认服务器允许访问邮箱服务商的 465 或 587 端口。首次配置请看[工作台使用说明](WORKBENCH.md#通知与日志)。买家 ID 和消息正文默认不随邮件发送。
 
 - 更新后会展示本次内容，只有点击“我已知晓”并保存成功才不再提示；确认按工作台用户和版本保存，未确认时刷新仍可查看。
 - 运行表改为累计运行与重授权次数。旧版没有的历史不补造，自动续期不算一次新授权。
@@ -21,7 +21,7 @@
 ### 2. 获取 Release 安装包
 从 GitHub Releases 下载正式版源码安装包：
 ```bash
-VERSION=0.5.4
+VERSION=0.5.5
 curl -fLO "https://github.com/tswawa/xianyu-saas/releases/download/v${VERSION}/xianyu-saas-${VERSION}-source.zip"
 unzip -q "xianyu-saas-${VERSION}-source.zip"
 cd "xianyu-saas-${VERSION}"
@@ -99,10 +99,10 @@ docker compose up -d --build
 
 ### 2. 首次安装
 
-从官方 GitHub Releases 下载对应架构的安装器，执行 `install` 命令。以下命令安装 0.5.4，ARM64 机器请将 `ARCH` 改为 `aarch64`：
+从官方 GitHub Releases 下载对应架构的安装器，执行 `install` 命令。以下命令安装 0.5.5，ARM64 机器请将 `ARCH` 改为 `aarch64`：
 
 ```bash
-VERSION=0.5.4
+VERSION=0.5.5
 ARCH=x86_64  # ARM64 改为 aarch64
 curl -fLO "https://github.com/tswawa/xianyu-saas/releases/download/v${VERSION}/xianyu-saas-${VERSION}-linux-${ARCH}"
 chmod +x "xianyu-saas-${VERSION}-linux-${ARCH}"
@@ -111,7 +111,7 @@ sudo "./xianyu-saas-${VERSION}-linux-${ARCH}" install --version "$VERSION"
 
 也可以通过仓库内的在线安装脚本自动识别架构并安装：
 ```bash
-sudo bash deploy/install.sh --version 0.5.4
+sudo bash deploy/install.sh --version 0.5.5
 ```
 
 - **访问地址**：`http://127.0.0.1:8096/xianyu-saas/`

@@ -1,6 +1,6 @@
 {
   "name": "xianyu-saas",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "private": true,
   "description": "按店铺账号隔离的闲鱼客服工作台、服务端与自动客服 worker",
   "license": "GPL-3.0-only",
@@ -45,7 +45,7 @@
     "test:docker-install": "backend/.venv/bin/python tests/docker-install-contract.py",
     "test:repository": "python3 tests/repository-contract.py && python3 -B tests/downloads-contract.py",
     "test:ui": "node tests/ui-check.mjs",
-    "test:workbench": "backend/.venv/bin/python tests/trades-contract.py && backend/.venv/bin/python tests/advanced-delivery-contract.py && backend/.venv/bin/python tests/product-actions-contract.py && backend/.venv/bin/python tests/model-profiles-contract.py && backend/.venv/bin/python tests/buyer-notes-contract.py && backend/.venv/bin/python tests/notifications-contract.py && backend/.venv/bin/python tests/qq-binding-contract.py && backend/.venv/bin/python tests/shop-storage-contract.py && backend/.venv/bin/python tests/operations-workbench-contract.py",
+    "test:workbench": "backend/.venv/bin/python tests/trades-contract.py && backend/.venv/bin/python tests/advanced-delivery-contract.py && backend/.venv/bin/python tests/product-actions-contract.py && backend/.venv/bin/python tests/model-profiles-contract.py && backend/.venv/bin/python tests/buyer-notes-contract.py && backend/.venv/bin/python tests/notifications-contract.py && backend/.venv/bin/python tests/smtp-contract.py && backend/.venv/bin/python tests/smtp-loopback-contract.py && backend/.venv/bin/python tests/qq-binding-contract.py && backend/.venv/bin/python tests/shop-storage-contract.py && backend/.venv/bin/python tests/operations-workbench-contract.py",
     "test:workbench:ui": "backend/.venv/bin/python tests/workbench-modules-ui.py && backend/.venv/bin/python tests/catalog-auto-ui.py && backend/.venv/bin/python tests/trades-sync-ui.py && backend/.venv/bin/python tests/product-actions-ui.py && backend/.venv/bin/python tests/buyer-notes-ui.py && backend/.venv/bin/python tests/notifications-ui.py && backend/.venv/bin/python tests/shop-storage-ui.py",
     "test:worker": "cd worker && timeout 20m prlimit --as=3221225472 -- .venv/bin/python -m unittest discover -s tests -v",
     "test:lifecycle": "backend/.venv/bin/python tests/shop-lifecycle-contract.py && backend/.venv/bin/python tests/shop-lifecycle-api-contract.py && SAAS_UI_SCOPE=shop-lifecycle node tests/ui-check.mjs",

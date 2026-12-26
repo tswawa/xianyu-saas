@@ -69,6 +69,10 @@ def save_fact(db, source, row, now):
             raise ValueError('order conflict')
     changes = {k: row[k] for k in FIELDS[source] if row.get(k) is not None}
     if source == 'orders':
+        # A Worker may start just before the consumer upgrades an existing v1 store.
+        if row.get('paid_at') and (('paid_at' in old.keys()) if old else
+                db.execute("SELECT 1 FROM pragma_table_info('trades') WHERE name='paid_at'").fetchone()):
+            changes['paid_at'] = row['paid_at']
         # Incomplete source rows must not retain stale positive authorization.
         changes['order_permission'] = row.get('order_permission')
         changes.setdefault('state', 'unknown')
@@ -272,6 +276,19 @@ async def execute_rating(agent, db, job):
 
 async def tick(agent, db):
     now = time.time()
+    hint = getattr(agent, '_order_refresh_requested', None)
+    if isinstance(hint, (int, float)) and hint > 0:
+        # A payment hint only accelerates the usual seller read. Never jump
+        # over an active page, the stream cooldown, or a permission refusal.
+        stream = db.execute("SELECT * FROM streams WHERE source='orders'").fetchone()
+        if (stream['last_success'] or 0) >= hint or now - hint > 300:
+            agent._order_refresh_requested = None
+        elif (not stream['requested'] and stream['retry_at'] <= now and stream['page'] == 1
+              and stream['status'] not in ('unsupported','forbidden')):
+            with db:
+                db.execute("""UPDATE streams SET requested=?,status='queued',automatic=1 WHERE source='orders'
+                    AND requested=0 AND retry_at<=? AND page=1 AND status NOT IN ('unsupported','forbidden')""", (now,now))
+            agent._order_refresh_requested = None
     schedule(db, now)
     # Older analytics requests must not get ahead of transaction pages. Keep round-robin within trades.
     stream = db.execute('''SELECT * FROM streams WHERE requested>0 AND retry_at<=?

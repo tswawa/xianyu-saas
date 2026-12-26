@@ -48,6 +48,12 @@ class SellerReaderTest(unittest.TestCase):
         body = self.payload("mtop.taobao.idle.trade.merchant.sold.get")
         self.assertEqual((body["queryCode"], body["pageNumber"], body["rowsPerPage"]), ("ALL", 2, 20))
 
+    def test_payment_requires_explicit_consistent_seller_time(self):
+        for state, stamp, expected in [('待付款', 1800000000, None), ('待发货', '1800000000000', 1800000000),
+                                       ('已发货', None, None), ('交易成功', 'bad', None), ('交易成功', 1600000000, None)]:
+            self.page({'commonData':{'orderId':'1001','orderStatus':state,'paySuccessTime':stamp,'createTime':1700000000}})
+            self.assertEqual(read_orders(self.api,1,10)['items'][0].get('paid_at'), expected)
+
     def test_order_status_and_refund_are_independent(self):
         for value, expected in [("待付款", "awaiting_payment"), ("NOT_SHIP", "awaiting_shipment"),
                                 ("已发货", "shipped"), ("TRADE_CLOSED", "closed"), (2, "unknown")]:

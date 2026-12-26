@@ -204,6 +204,10 @@ def _normalize(item, source):
     if source in ('orders', 'ratings') and 'sellerRateStatus' in common:
         facts['level_selectable'] = str(common['sellerRateStatus']) == '5'
     if orders:
+        paid_at = _timestamp(common.get('paySuccessTime'))
+        if (paid_at and (created is None or paid_at >= created)
+                and facts['state'] in ('awaiting_shipment', 'shipped', 'completed')):
+            facts['paid_at'] = paid_at
         permission = _permission(item, common)
         if permission is not None:
             facts['order_permission'] = permission

@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -38,9 +37,11 @@ def main():
             raise SystemExit('installed Windows dependency differs from the lock')
     commit = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
     dirty = bool(subprocess.check_output(['git', '-C', str(ROOT), 'status', '--porcelain'], text=True).strip())
+    if dirty:
+        raise SystemExit('Windows packaging requires a clean committed worktree')
     metadata = {'version': version, 'commit': commit, 'dirty': dirty, 'build_time': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'platform': 'windows-x86_64'}
     (stage / 'build-info.json').write_text(json.dumps(metadata, sort_keys=True), encoding='utf-8')
-    tracked = subprocess.check_output(['git', '-C', str(ROOT), 'ls-files', '--cached', '--others', '--exclude-standard', '-z']).decode('utf-8').split('\0')
+    tracked = subprocess.check_output(['git', '-C', str(ROOT), 'ls-tree', '-r', '--name-only', '-z', commit]).decode('utf-8').split('\0')
     selected = []
     for name in filter(None, tracked):
         path = Path(name)
@@ -62,6 +63,8 @@ def main():
         selected.append(name)
     required = {'backend/app.py', 'backend/windows_runtime.py', 'backend/login_credentials.py',
                 'backend/catalog_sync.py', 'backend/shop_changes.py', 'backend/sync_schedule.py',
+                'backend/notification_channels.py', 'backend/notification_events.py', 'backend/notifications.py',
+                'backend/notification_smtp.py', 'backend/notification_orders.py', 'frontend/assets/notifications.js',
                 'worker/main.py', 'worker/inbox_sync.py', 'worker/trade_sync.py', 'frontend/index.html',
                 'frontend/assets/release-notice.json', 'deploy/windows/app.ico'}
     if not required.issubset(selected):

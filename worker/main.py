@@ -1807,6 +1807,9 @@ class XianyuLive:
         event = self.parse_paid_order_event(message)
         if event is None:
             return False
+        # A push is a hint, not proof of payment. Request an early read on the
+        # existing transaction lane, never wait for sync or notification I/O.
+        self._order_refresh_requested = time.time()
         binding = self.delivery_store.get_chat_binding(event["session_id"])
         if binding is None:
             self._record_unverified_manual(event, "chat_binding_unavailable")
@@ -1858,6 +1861,7 @@ class XianyuLive:
                 paid_amount=detail["paid_amount"],
                 quantity=detail["quantity"],
                 route_proof=advanced_rules.proof(item_config, detail),
+                notice_item_id=detail['item_id'] if not rejection and not detail.get('in_refund') else None,
             )
         else:
             if (
@@ -4657,11 +4661,12 @@ class XianyuLive:
             return await self._process_buyer_chat(
                 chat_id, sender_id, item_id, content, source_id,
                 media=media, content_type=content_type, platform_ref=platform_ref,
+                notice_at=min(create_time / 1000, time.time()),
             )
 
     async def _process_buyer_chat(
         self, chat_id, sender_id, item_id, content, source_id,
-        media=None, content_type="text", platform_ref=None,
+        media=None, content_type="text", platform_ref=None, notice_at=None,
     ):
         self._refresh_runtime_config()
         assistant_source = f"assistant:{source_id}"
@@ -4684,6 +4689,8 @@ class XianyuLive:
             content_type=content_type,
             media=media,
             platform_ref=platform_ref,
+            notice_account=self.inbox_sync.ref if notice_at is not None else None,
+            notice_at=notice_at,
         )
         if not inserted:
             user_record = self.context_manager.get_source_message(source_id)

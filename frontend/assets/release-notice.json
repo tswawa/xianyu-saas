@@ -1,11 +1,11 @@
 {
-  "version": "0.5.4",
+  "version": "0.5.5",
   "product_name": "闲鱼多店铺助手",
   "highlights": [
-    {"icon": "layers", "title": "推理模型有更多输出空间", "description": "连接测试起始额度为 4,096 Token，客服、沙盘和知识整理为 8,192 Token，单次最高 16,384 Token。"},
-    {"icon": "shield-check", "title": "避免发送半截回复", "description": "识别被截断的答复和只有思考内容的回复。时间充足时最多再试一次，仍不完整就不发送。"},
-    {"icon": "wifi", "title": "兼容更多模型接口", "description": "模型明确拒绝部分参数或输出额度时，系统会尝试调整。测试失败时可以看到更具体的提示。"},
-    {"icon": "clock", "title": "减少工作台等待", "description": "模型生成回复时，工作台可以继续处理其他请求。首次生成和重试共用超时时间。"}
+    {"icon": "wifi", "title": "新增邮件通知", "description": "支持 QQ、163、126、Gmail 和自定义 SMTP，最多设置 5 个收件邮箱，可与 QQ 机器人、企业微信同时使用。"},
+    {"icon": "store", "title": "买家一发消息就能提醒", "description": "新消息和需要人工接待可以分别开启。默认只发条数，勾选并确认后，邮件可显示之后收到的买家 ID 和文字。"},
+    {"icon": "package-check", "title": "分别提醒下单、付款和发货", "description": "可选择接收新订单、买家付款、自动发货成功或发货异常提醒。邮件可另选附带商品名、金额和发货方式。"},
+    {"icon": "clock", "title": "后台发送，不耽误发货", "description": "同一笔付款只提醒一次。通知记录可查看邮件服务是否接受，结果未知时不会自动重发。"}
   ],
   "community": {
     "group_name": "电子商务交流群",

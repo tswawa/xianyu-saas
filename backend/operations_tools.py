@@ -160,7 +160,7 @@ WORKBENCH = {
                          _schema({'days': {'type': 'integer', 'enum': [1, 7, 30]}}), None, 'analytics.read'),
     'trade_settings_get': ('查询本店自动同步、自动评价模式、等待分钟数、同步时间及评价任务状态。', _schema({}), None, 'shop.configure'),
     'product_actions_list': ('本店最近20条改价及上下架记录。submitted 仅代表受理，unknown 需要核对，verified 已核验。', _schema({}), None, 'products.manage'),
-    'notification_status': ('查看本店通知开关、提醒事件、QQ与企业微信渠道和最近10条发送结果。', _schema({}), None, 'shop.configure'),
+    'notification_status': ('查看本店通知开关、提醒事件、QQ、企业微信、邮件渠道和最近10条发送结果。', _schema({}), None, 'shop.configure'),
     'delivery_audit': ('检查本店商品发货绑定是否启用、暂停、缺失或冲突，最多列30件问题商品。', _schema({}), None, 'fulfillment.manage'),
     'storage_usage': ('统计本店各类文件占用和可清理的归档日志大小，单位字节。', _schema({}), None, 'runtime.logs'),
     'inbox_summary': ('统计本店最近1000个会话里的未读会话、未读消息和待人工会话数。', _schema({}), None, 'records.read'),

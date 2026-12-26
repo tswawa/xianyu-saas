@@ -129,6 +129,22 @@ class TestShop(unittest.TestCase):
         (self.dir/'cookies.txt').write_text('unb=987; _m_h5_tk=other_value')
         self.assertEqual(self.client.get(self.path).json()['total'],0)
 
+    def test_payment_hint_accelerates_only_orders_and_respects_cooldown(self):
+        self.sync()
+        self.calls.clear()
+        with closing(trade_sync.database(self.agent)) as db:
+            last = db.execute("SELECT MAX(last_success) FROM streams").fetchone()[0]
+            self.agent._order_refresh_requested = last + 1
+            with patch.object(time, 'time', return_value=last+3) as clock:
+                asyncio.run(trade_sync.tick(self.agent, db))
+                self.assertFalse(self.calls)
+                self.facts['paid_at'] = last
+                clock.return_value = last + 61
+                asyncio.run(trade_sync.tick(self.agent, db))
+                asyncio.run(trade_sync.tick(self.agent, db))
+                self.assertEqual(self.calls,['read_orders'])
+                self.assertEqual(db.execute('SELECT paid_at FROM trades').fetchone()[0],last)
+
     def test_page_transaction_rolls_back_and_filters_before_pagination(self):
         self.sync()
         with closing(trade_sync.database(self.agent)) as db:
@@ -377,6 +393,20 @@ class TestShop(unittest.TestCase):
             trade_sync.schedule(db, self.now+610)
             self.assertEqual(db.execute('SELECT COUNT(*) FROM streams WHERE requested>0').fetchone()[0], 6)
             self.assertNotIn('submit_rating', self.calls)
+
+    def test_paid_timestamp_additive_upgrade_does_not_backfill_old_sales(self):
+        path = self.dir / f'trades-{self.ref}.db'
+        import sqlite3
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(sync_schedule.SCHEMA.replace('paid_at REAL, ', '').replace(
+                'CREATE INDEX IF NOT EXISTS trade_paid ON trades(paid_at);', ''))
+            with db:
+                db.execute("INSERT INTO trades(order_id,observed_at,state) VALUES('709',?,'completed')", (self.now,))
+        self.assertTrue(sync_schedule.ensure_trade_store(1, 'default', self.ref))
+        with closing(trade_sync.database(self.agent)) as db:
+            self.assertEqual(tuple(db.execute('SELECT order_id, state, paid_at FROM trades').fetchone()),
+                             ('709', 'completed', None))
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 1)
 
     def test_failed_page_resumes_after_backoff_not_next_daily_cycle(self):
         self.interval(1440).raise_for_status()

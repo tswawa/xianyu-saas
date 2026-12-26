@@ -74,7 +74,7 @@ def main():
     origin = ""
     try:
         first = launch()
-        assert request("/version/public")[1]["version"] == "0.5.4"
+        assert request("/version/public")[1]["version"] == "0.5.5"
         assert request("/auth/capabilities")[1]["first_registration_available"] is True
         result = request("/auth/register", {"username": username, "password": password})[1]
         assert result["role"] == "admin"
@@ -86,8 +86,13 @@ def main():
         phases.append("windows-update-capability-reported-correctly")
         notice = request("/version/notice")[1]
         assert notice["acknowledged"] is False
-        request("/version/notice/acknowledge", {"version": "0.5.4", "acknowledged": True})
+        request("/version/notice/acknowledge", {"version": "0.5.5", "acknowledged": True})
         phases.append("explicit-release-acknowledgement")
+        notifications = request('/bot/notifications')[1]
+        assert set(notifications['channels']) == {'smtp', 'qq', 'wecom'}
+        assert not notifications['channels']['smtp']['configured'] and not notifications['mail_buyer_details']
+        assert not notifications['enabled'] and not any(notifications['events'].values())
+        phases.append('notifications-private-by-default')
         a = request("/bot/cards", {"name": "Offline pool A", "codes": [{"code": "SYNTHETIC-WINDOWS-ONLY-A"}]})[1]["pool"]["id"]
         b = request("/bot/cards", {"name": "Offline pool B", "codes": [{"code": "SYNTHETIC-WINDOWS-ONLY-B"}]})[1]["pool"]["id"]
         assert a != b and len(request("/bot/cards")[1]["pools"]) == 3

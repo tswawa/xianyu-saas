@@ -82,6 +82,28 @@ class InboxSyncTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.context.db_path)) as con:
             return con.execute('SELECT role,content FROM messages ORDER BY id').fetchall()
 
+    def live_notices(self):
+        with closing(sqlite3.connect(self.context.db_path)) as con:
+            return con.execute('SELECT role,notice_account,notice_at FROM messages WHERE notice_account IS NOT NULL').fetchall()
+
+    async def test_only_live_buyer_messages_generate_notice_markers(self):
+        self.snapshot([ITEM])
+        self.agent.enter_manual_mode(CID)
+        seller = push('801')
+        seller['1']['10']['senderUserId'] = OWNER
+        await self.agent._process_chat_message(seller)
+        expired = push('802')
+        expired['1']['5'] -= self.agent.message_expire_time + 60000
+        await self.agent._process_chat_message(expired)
+        with patch.object(self.agent,'is_system_message',return_value=True):
+            await self.agent._process_chat_message(push('803'))
+        self.assertFalse(self.live_notices())
+        buyer = push('804')
+        await self.agent._process_chat_message(buyer)
+        await self.agent._process_chat_message(buyer)
+        self.assertEqual(self.live_notices(), [('user',REF,buyer['1']['5']/1000)])
+        self.agent.send_text_reliably.assert_not_awaited()
+
     async def test_first_message_before_product_sync_recovers_once(self):
         event=self.store.record_inbound_event('event-1','chat:'+CID,push())
         await self.agent._run_inbound_chat_worker(event.chat_id)
@@ -98,6 +120,7 @@ class InboxSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.context.get_customer_conversation_scope(CID,ITEM,REF)['scope'],'owned')
         self.assertEqual(len(self.store.pending_inbound_events()),0)
         self.assertEqual(self.messages().count(('user','你好')),1)
+        self.assertEqual(len(self.live_notices()),1)
         self.agent.send_text_reliably.assert_awaited_once()
 
     async def test_unconfirmed_is_bounded_and_never_sends_old_messages(self):
@@ -199,6 +222,7 @@ class InboxSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.sync.scan(self.ws)
         self.assertEqual(self.sync._read.await_count,3)
         self.assertEqual(self.messages(), [('user','你好'),('assistant','已回答')])
+        self.assertFalse(self.live_notices())
         self.assertEqual(self.context.get_customer_conversation_scope(CID,ITEM,REF)['scope'],'owned')
         await self.agent._process_chat_message(push())
         self.assertEqual(len(self.messages()),2)

@@ -310,6 +310,7 @@ class DeliveryStore:
             for column, declaration in (
                 ("platform_order_id", "TEXT"),
                 ("verified_at", "REAL"),
+                ("notice_item_id", "TEXT"),  # Only a verified, real-time seller payment.
                 ("platform_status", "TEXT"),
                 ("paid_amount", "TEXT"),
                 ("route_proof", "TEXT"),
@@ -322,6 +323,8 @@ class DeliveryStore:
                     conn.execute(
                         f"ALTER TABLE delivery_events ADD COLUMN {column} {declaration}"
                     )
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_notify_paid ON delivery_events(event_at) WHERE notice_item_id IS NOT NULL')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_notify_shipped ON delivery_events(platform_shipped_at) WHERE platform_shipped_at IS NOT NULL')
             inventory_columns = {row["name"] for row in conn.execute("PRAGMA table_info(inventory)")}
             if "pool_id" not in inventory_columns:
                 conn.execute("ALTER TABLE inventory ADD COLUMN pool_id TEXT NOT NULL DEFAULT 'redeem'")
@@ -1173,6 +1176,7 @@ class DeliveryStore:
         paid_amount: str,
         quantity: int = 1,
         route_proof: Optional[str] = None,
+        notice_item_id: Optional[str] = None,
     ) -> PaymentEvent:
         """Persist platform proof before inventory can be reserved."""
         platform_order_id = str(platform_order_id)
@@ -1224,7 +1228,7 @@ class DeliveryStore:
                     UPDATE delivery_events
                     SET platform_order_id = ?, verified_at = COALESCE(verified_at, ?),
                         platform_status = ?, paid_amount = ?, quantity = ?, route_proof = ?,
-                        status = ?, updated_at = ?
+                        notice_item_id = COALESCE(notice_item_id, ?), status = ?, updated_at = ?
                     WHERE order_key = ?
                     """,
                     (
@@ -1234,6 +1238,7 @@ class DeliveryStore:
                         paid_amount,
                         quantity,
                         route_proof,
+                        notice_item_id,
                         next_status,
                         now,
                         order_key,

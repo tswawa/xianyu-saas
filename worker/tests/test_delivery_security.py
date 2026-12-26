@@ -931,6 +931,12 @@ class AgentTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order.status, "delivered")
         self.assertEqual(order.platform_status, "2")
         self.assertIsNotNone(order.verified_at)
+        with closing(self.agent.delivery_store._connect()) as con:
+            rows = con.execute('SELECT notice_item_id,event_at,platform_shipped_at FROM delivery_events').fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['notice_item_id'], order.item_id)
+        self.assertAlmostEqual(rows[0]['event_at'], event['4']/1000)
+        self.assertIsNotNone(rows[0]['platform_shipped_at'])
         counts = self.agent.delivery_store.inventory_counts()["redeem"]
         self.assertEqual(counts["available"], 2)
         self.assertEqual(counts["delivered"], 1)

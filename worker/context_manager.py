@@ -401,6 +401,14 @@ class ChatContextManager:
 
         if 'platform_ref' not in columns:
             cursor.execute('ALTER TABLE messages ADD COLUMN platform_ref TEXT')
+        # Only live buyer pushes get these markers. Existing messages, history
+        # imports and seller/system messages stay NULL across upgrades.
+        if 'notice_account' not in columns:
+            cursor.execute('ALTER TABLE messages ADD COLUMN notice_account TEXT')
+        if 'notice_at' not in columns:
+            cursor.execute('ALTER TABLE messages ADD COLUMN notice_at REAL')
+        cursor.execute('''CREATE INDEX IF NOT EXISTS idx_buyer_notice ON messages(notice_account,id)
+                          WHERE notice_account IS NOT NULL''')
 
         # 创建索引以加速查询
         cursor.execute('''
@@ -1462,7 +1470,7 @@ class ChatContextManager:
 
     def add_message_by_chat(
         self, chat_id, user_id, item_id, role, content, source_id=None,
-        *, content_type="text", media=None, platform_ref=None,
+        *, content_type="text", media=None, platform_ref=None, notice_account=None, notice_at=None,
     ):
         """
         基于会话ID添加新消息到对话历史
@@ -1486,12 +1494,13 @@ class ChatContextManager:
             cursor.execute(
                 """
                 INSERT OR IGNORE INTO messages
-                    (user_id, item_id, role, content, timestamp, chat_id, source_id, content_type, media_json, platform_ref)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (user_id, item_id, role, content, timestamp, chat_id, source_id, content_type, media_json,
+                     platform_ref, notice_account, notice_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """
                 , (
                     user_id, item_id, role, content, self._now_iso(), chat_id, source_id,
-                    clean_type, encoded_media, platform_ref,
+                    clean_type, encoded_media, platform_ref, notice_account, notice_at,
                 )
             )
 

@@ -5,7 +5,7 @@
   const outcomes = { verified: "已核验在售", submitted: "平台已受理", rejected: "平台未受理", unknown: "提交结果未知" };
   const checks = { pending: "待同步核对", matched: "核对结果与目标一致", different: "最新同步与目标不一致", unavailable: "最新同步无法核对" };
   const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-  const icon = name => `<svg class="icon" aria-hidden="true"><use href="/xianyu-saas/assets/icons.svg?v=20261225-02#${name}"></use></svg>`;
+  const icon = name => `<svg class="icon" aria-hidden="true"><use href="/xianyu-saas/assets/icons.svg?v=20261226-03#${name}"></use></svg>`;
 
   function changeText(change) {
     const unit = change.action === "price" ? "¥" : "";

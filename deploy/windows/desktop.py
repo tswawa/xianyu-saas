@@ -236,7 +236,7 @@ class LocalServer:
             raise RuntimeError("local API did not become ready")
         self._spawn("consumer")
         _write_json(self.data / "running.json", {"pid": os.getpid(), "identity": process_identity(os.getpid()),
-            "origin": self.origin, "instance": self.instance, "version": "0.5.4"})
+            "origin": self.origin, "instance": self.instance, "version": "0.5.5"})
         return self.origin + "/xianyu-saas/"
 
     def close(self):

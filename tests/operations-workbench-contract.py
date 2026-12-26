@@ -62,7 +62,8 @@ class WorkbenchTools(unittest.TestCase):
                 ('7000000000001234', '101', '测试商品', 'PRIVATE_BUYER', '3.00', 2, 'completed', 'eligible', 'active', f.now-1, f.now))
         with f.db.con:
             f.db.con.execute('INSERT INTO notification_settings VALUES(1,11,1,1,?,?,?)',
-                ('{"channels":["qq"],"events":["refund"]}', '{"qq":"PRIVATE_KEY"}', '{}'))
+                (json.dumps({'channels':['qq','smtp'],'events':['refund','order_paid'],'smtp_ref':self.ref}),
+                 '{"qq":"PRIVATE_KEY","smtp":"PRIVATE_EMAIL"}', '{}'))
             for account, kind in [(11, 'refund'), (12, 'offline')]:
                 f.db.con.execute('''INSERT INTO notification_events(user_id,account_id,kind,message,created_at,browser,results)
                     VALUES(1,?,?,?, ?,0,?)''', (account,kind,'PRIVATE_MESSAGE',f.now,'{"qq":"failed"}'))
@@ -90,6 +91,8 @@ class WorkbenchTools(unittest.TestCase):
         self.assertEqual(responses['trade_settings_get']['mode'], 'off')
         self.assertEqual(len(responses['notification_status']['recent']), 1)
         self.assertTrue(responses['notification_status']['channels']['qq'])
+        self.assertTrue(responses['notification_status']['channels']['smtp'])
+        self.assertIn('order_paid',responses['notification_status']['events'])
         self.assertEqual(len(responses['product_actions_list']['recent']), 1)
         self.assertEqual(responses['delivery_audit']['counts'], {'enabled':2})
         self.assertEqual(responses['storage_usage']['sizes']['logs'], len('PRIVATE_LOG'))

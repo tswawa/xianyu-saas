@@ -1,4 +1,4 @@
-"""Fixed-host outbound notifications. Never forward provider diagnostics."""
+"""Pinned outbound notifications. Never forward provider diagnostics."""
 from __future__ import annotations
 
 import ipaddress
@@ -7,8 +7,10 @@ import os
 import re
 from urllib.parse import urlsplit
 
+import notification_smtp
 
-CHANNELS = ('wecom', 'qq')
+
+CHANNELS = ('wecom', 'qq', 'smtp')
 _WECOM = re.compile(r'https://qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=[\w-]+', re.ASCII)
 _QQ_API = 'https://api.bot.qq.com'
 _QQ_TARGETS = {'group': 'groups', 'user': 'users'}
@@ -17,10 +19,14 @@ _QQ_TARGETS = {'group': 'groups', 'user': 'users'}
 def validate(channel: str, fields: dict):
     """Only accept complete replacements. The openid is a single path segment."""
     if channel not in CHANNELS or not isinstance(fields, dict) or any(
-        not isinstance(v, str) or not re.fullmatch(r'[!-~]{1,2048}', v) for v in fields.values()
+        not isinstance(v, str) or not v.strip() or not re.fullmatch(
+            r'[ -~]{1,2048}' if channel == 'smtp' and key == 'password' else r'[!-~]{1,2048}', v)
+        for key, v in fields.items()
     ):
         raise ValueError
-    if channel == 'wecom':
+    if channel == 'smtp':
+        notification_smtp.validate(fields)
+    elif channel == 'wecom':
         if set(fields) != {'url'} or not _WECOM.fullmatch(fields['url']):
             raise ValueError
     elif (set(fields) != {'app_id', 'app_secret', 'target_type', 'openid'}
@@ -56,14 +62,19 @@ def _qq_reason(code):
     return 'rejected'
 
 
+def _resolved_target(service, url):
+    target = service._bounded_resolved_target(url, allow_loopback=False, timeout=3, agent=True)
+    resolved, addresses = target
+    if resolved != urlsplit(url) or not addresses or any(not _public(ipaddress.ip_address(a[3][0])) for a in addresses):
+        raise ValueError
+    return target
+
+
 def _post(service, url, payload, before_send, *, token=None):
     parsed = urlsplit(url)
     if parsed.scheme != 'https' or parsed.netloc not in {'api.bot.qq.com', 'qyapi.weixin.qq.com'}:
         raise ValueError
-    target = service._bounded_resolved_target(url, allow_loopback=False, timeout=3, agent=True)
-    resolved, addresses = target
-    if resolved != parsed or not addresses or any(not _public(ipaddress.ip_address(a[3][0])) for a in addresses):
-        raise ValueError
+    target = _resolved_target(service, url)
     headers = {'Content-Type': 'application/json; charset=utf-8', 'Accept-Encoding': 'identity'}
     if token is not None:
         headers['Authorization'] = f'QQBot {token}'
@@ -116,8 +127,15 @@ def send(service, channel: str, fields: dict, events: list[dict], *, before_send
     if os.environ.get('SAAS_TESTING') == '1':
         return False
     validate(channel, fields)
-    text = '【店铺通知】' + '；'.join(item['message'] for item in events)
     try:
+        if channel == 'smtp':
+            reason = notification_smtp.deliver(
+                fields, events, resolve=lambda url: _resolved_target(service, url), before_send=before_send,
+            )
+            if reason is not None:
+                raise _Rejected(reason)
+            return True
+        text = '【店铺通知】' + '；'.join(item['message'] for item in events)
         if channel == 'qq':
             _qq(service, fields, text, before_send)
         else:

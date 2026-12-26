@@ -275,7 +275,11 @@ def test_ui(base, auth):
         page.locator('#refundRoot tbody tr').wait_for()
         view('notifications')
         page.locator('#notificationsRoot .sn-channel').first.wait_for()
-        assert page.locator('#notificationsRoot .sn-channel').count() == 2
+        assert page.locator('#notificationsRoot .sn-channel').count() == 3
+        assert page.locator('#notificationsRoot').get_by_text('邮件通知', exact=True).is_visible()
+        assert page.locator('#notificationsRoot').get_by_text('买家付款', exact=True).is_visible()
+        assert page.locator('#notificationsRoot').get_by_label('买家新消息', exact=True).is_visible()
+        assert page.locator('#notificationsRoot').get_by_text('自动发货成功', exact=True).is_visible()
         view('goods')
         page.locator('[data-advanced-item="101"]:visible').first.click()
         page.locator('#deliveryRuleDialog[open] select').first.wait_for()

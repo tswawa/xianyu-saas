@@ -4,7 +4,7 @@
 
   const API_PREFIX = "/xianyu-saas";
   const QR_LOGIN_POLL_MS = 1500;
-  const ASSET_VERSION = "20261225-02";
+  const ASSET_VERSION = "20261226-03";
   const AI_TEXT_PLACEHOLDERS = new Set(["无", "暂无", "没有", "未填写", "待填写", "待补充", "占位", "n/a", "na", "none", "null", "todo", "tbd"]);
   const ICONS = API_PREFIX + "/assets/icons.svg?v=" + ASSET_VERSION + "#";
   // 旧版视图 key → 新版视图 key（历史会话/书签兜底）。
@@ -8864,7 +8864,7 @@
     return `
       <div class="ops-error-card">
         <div class="ops-error-head">
-          <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261225-02#circle-alert"></use></svg>
+          <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261226-03#circle-alert"></use></svg>
           <strong>${escapeHtml(err.message || "操作执行异常")}</strong>
         </div>
         <div class="ops-error-meta">${meta}</div>
@@ -9291,7 +9291,7 @@
       container.innerHTML = `
         <div class="ops-empty-panel">
           <div class="ops-empty-icon">
-            <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261225-02#sparkles"></use></svg>
+            <svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261226-03#sparkles"></use></svg>
           </div>
           <h3>想了解店铺的哪些情况？</h3>
           <p>选个问题，或者直接在下面输入。交易数据以上次同步为准。</p>
@@ -9312,7 +9312,7 @@
       html += `
         <div class="ops-msg-wrap ops-msg-assistant">
           <div class="ops-bubble-assistant ops-run-progress">
-            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261225-02#refresh-cw"></use></svg>
+            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261226-03#refresh-cw"></use></svg>
             <span>正在加载运维历史记录…</span>
           </div>
         </div>
@@ -9413,7 +9413,7 @@
       html += `
         <div class="ops-msg-wrap ops-msg-assistant">
           <div class="ops-bubble-assistant ops-run-progress">
-            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261225-02#refresh-cw"></use></svg>
+            <svg class="icon spin"><use href="/xianyu-saas/assets/icons.svg?v=20261226-03#refresh-cw"></use></svg>
             <span>${escapeHtml(progressText)}</span>
           </div>
         </div>
@@ -9432,7 +9432,7 @@
       let retryBtn = "";
       if (isTerminalFailure && isRecoverable) {
         const runId = r.id || r.run_id;
-        retryBtn = `<button type="button" class="button button-secondary button-compact ops-retry-btn" data-retry-run="${escapeHtml(runId)}"><svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261225-02#refresh-cw"></use></svg><span>重试失败任务</span></button>`;
+        retryBtn = `<button type="button" class="button button-secondary button-compact ops-retry-btn" data-retry-run="${escapeHtml(runId)}"><svg class="icon"><use href="/xianyu-saas/assets/icons.svg?v=20261226-03#refresh-cw"></use></svg><span>重试失败任务</span></button>`;
       }
 
       html += `

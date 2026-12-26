@@ -28,12 +28,14 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
  order_id TEXT PRIMARY KEY, item_id TEXT, title TEXT, buyer_id TEXT,
  state TEXT NOT NULL DEFAULT 'unknown', amount TEXT, quantity INTEGER,
- created_at REAL, completed_at REAL, orders_at REAL,
+ created_at REAL, paid_at REAL, completed_at REAL, orders_at REAL,
  seller_rating TEXT NOT NULL DEFAULT 'unknown', buyer_rated INTEGER, ratings_at REAL,
  order_permission TEXT, rating_permission TEXT,
  refund TEXT NOT NULL DEFAULT 'unknown', refund_amount TEXT, refunds_at REAL, refund_changed_at REAL,
  observed_at REAL NOT NULL
 );
+CREATE INDEX IF NOT EXISTS trade_created ON trades(created_at);
+CREATE INDEX IF NOT EXISTS trade_paid ON trades(paid_at);
 CREATE INDEX IF NOT EXISTS trade_completed ON trades(completed_at,order_id);
 CREATE INDEX IF NOT EXISTS trade_ratings ON trades(seller_rating,completed_at);
 CREATE INDEX IF NOT EXISTS trade_refunds ON trades(refund,refunds_at);
@@ -129,6 +131,15 @@ def connection(storage, uid, key, ref, *, write=False, timeout=2):
             with db:
                 db.execute('UPDATE sync_schedule SET interval_minutes=? WHERE id=1 AND revision=0 AND interval_minutes=15',
                            (DEFAULT_MINUTES,))
+        if write and not db.execute("SELECT 1 FROM pragma_table_info('trades') WHERE name='paid_at'").fetchone():
+            # Upgrade a v1 store on its next regular bootstrap. Never derive
+            # a payment timestamp from the time of the sync itself.
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                if not db.execute("SELECT 1 FROM pragma_table_info('trades') WHERE name='paid_at'").fetchone():
+                    db.execute('ALTER TABLE trades ADD COLUMN paid_at REAL')
+                    db.execute('CREATE INDEX IF NOT EXISTS trade_created ON trades(created_at)')
+                    db.execute('CREATE INDEX IF NOT EXISTS trade_paid ON trades(paid_at)')
         if not write:
             db.execute('PRAGMA query_only=ON')
         yield db
