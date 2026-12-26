@@ -43,7 +43,7 @@
     "test:card-pool-save": "backend/.venv/bin/python tests/card-pool-save-contract.py",
     "test:deploy": "backend/.venv/bin/python tests/deploy-contract.py",
     "test:docker-install": "backend/.venv/bin/python tests/docker-install-contract.py",
-    "test:repository": "python3 tests/repository-contract.py",
+    "test:repository": "python3 tests/repository-contract.py && python3 -B tests/downloads-contract.py",
     "test:ui": "node tests/ui-check.mjs",
     "test:workbench": "backend/.venv/bin/python tests/trades-contract.py && backend/.venv/bin/python tests/advanced-delivery-contract.py && backend/.venv/bin/python tests/product-actions-contract.py && backend/.venv/bin/python tests/model-profiles-contract.py && backend/.venv/bin/python tests/buyer-notes-contract.py && backend/.venv/bin/python tests/notifications-contract.py && backend/.venv/bin/python tests/qq-binding-contract.py && backend/.venv/bin/python tests/shop-storage-contract.py && backend/.venv/bin/python tests/operations-workbench-contract.py",
     "test:workbench:ui": "backend/.venv/bin/python tests/workbench-modules-ui.py && backend/.venv/bin/python tests/catalog-auto-ui.py && backend/.venv/bin/python tests/trades-sync-ui.py && backend/.venv/bin/python tests/product-actions-ui.py && backend/.venv/bin/python tests/buyer-notes-ui.py && backend/.venv/bin/python tests/notifications-ui.py && backend/.venv/bin/python tests/shop-storage-ui.py",

@@ -127,6 +127,14 @@ python scripts/verify-public-release.py \
 
 ---
 
+### 下载量统计
+
+README 的 `downloads` 徽章显示所有公开 Release 附件的累计下载次数下限，不是独立用户数。安装包、清单、签名等均计入，不含 GitHub 自动生成的源码归档。按附件 ID 记录最高观测值，删除附件不扣减，重新上传同名文件产生新 ID 后独立计数。
+
+- 初始历史值来自 2026-12-19 的 GitHub API 快照：v0.4.6 为 335 次、v0.4.7 为 760 次、v0.5.0 为 490 次、v0.5.1 为 138 次，共 1,723 次。缺失的历史下载量不估算，因此显示 `+`。
+- [统计工作流](../.github/workflows/downloads.yml) 每小时及发布完成后采集，只有数据发生变化时才更新独立分支的 [downloads.json](https://github.com/tswawa/xianyu-saas/blob/download-stats/downloads.json)。请勿删除 `download-stats` 分支。
+- 撤下附件前，先在 Actions → **release download stats** 选择 `main` 手动运行，确认成功后再删除。上次采集后至删除前的新下载无法补回。徽章可能有几分钟缓存。
+
 ## 7. 运行端与维护者边界说明
 
 - **安装入口与更新入口分离**：普通用户首次安装使用上述 3 个入口文件；已安装实例后续直接通过 Web 控制台执行网页更新；

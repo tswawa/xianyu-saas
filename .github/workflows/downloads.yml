@@ -1,0 +1,40 @@
+name: release download stats
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+  release:
+    types: [published]
+  workflow_run:
+    workflows: [release, windows supplement]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-download-stats
+  cancel-in-progress: false
+
+jobs:
+  record:
+    if: >-
+      github.repository == 'tswawa/xianyu-saas' &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Check counter behavior offline
+        run: python3 -B tests/downloads-contract.py
+      - name: Record public asset counters on the stats branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/update-downloads.py

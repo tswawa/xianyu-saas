@@ -4,7 +4,7 @@
 
 项目适合需要同时管理多个闲鱼账号、处理重复咨询，或销售卡密、兑换码、网盘资料等虚拟商品的卖家。可以只使用关键词回复，也可以接入大模型，让客服结合商品信息和店铺知识回答问题；发货按商品单独配置。
 
-[![Release 累计下载量](https://img.shields.io/github/downloads/tswawa/xianyu-saas/total?style=flat&logo=github&label=downloads)](https://github.com/tswawa/xianyu-saas/releases)
+[![Release 附件累计下载量（已知下限）](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Ftswawa%2Fxianyu-saas%2Fdownload-stats%2Fdownloads.json&query=%24.display&label=downloads&style=flat&logo=github&color=97ca00&cacheSeconds=300)](https://github.com/tswawa/xianyu-saas/releases "含已记录的历史附件下载次数，+ 表示已知下限")
 [![GitHub Stars](https://img.shields.io/github/stars/tswawa/xianyu-saas?style=flat&logo=github)](https://github.com/tswawa/xianyu-saas/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/tswawa/xianyu-saas?style=flat&logo=github)](https://github.com/tswawa/xianyu-saas/forks)
 [![GitHub Issues](https://img.shields.io/github/issues/tswawa/xianyu-saas?style=flat&logo=github)](https://github.com/tswawa/xianyu-saas/issues)
